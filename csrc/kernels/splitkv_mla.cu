@@ -28,21 +28,29 @@ template<
     int START_HEAD_DIM_TILE_IDX,
     int END_HEAD_DIM_TILE_IDX,
     typename TMA_K_OneTile,
-    typename Engine0, typename Layout0,
-    typename Engine1, typename Layout1
+    typename CKV_ROPE_G_K,
+    typename CKV_ROPE
 >
 __forceinline__ __device__ void launch_kv_tiles_copy_tma(
-    Tensor<Engine0, Layout0> const &gKV,	// (PAGE_BLOCK_SIZE, HEAD_DIM_K)
-    Tensor<Engine1, Layout1> &sKV,	// (PAGE_BLOCK_SIZE, HEAD_DIM_K), swizzled
+    CKV_ROPE_G_K const &gKV,	// (PAGE_BLOCK_SIZE, CKV + ROPE)
+    CKV_ROPE &sKV,	// (PAGE_BLOCK_SIZE, CKV + ROPE), swizzled
     TMA_K_OneTile &tma_K,
     TMABarrier* barriers_K,
     int idx_in_warpgroup
 ) {
     if (idx_in_warpgroup == 0) {
-        auto thr_tma = tma_K.get_slice(_0{});
-        Tensor cur_gKV = thr_tma.partition_S(gKV)(_, _0{}, Int<START_HEAD_DIM_TILE_IDX>{});
-        Tensor cur_sKV = thr_tma.partition_D(sKV)(_, _0{}, Int<START_HEAD_DIM_TILE_IDX>{});
-        cute::copy(tma_K.with(reinterpret_cast<typename TMABarrier::ValueType &>(barriers_K[START_HEAD_DIM_TILE_IDX]), 0, cute::TMA::CacheHintSm90::EVICT_FIRST), cur_gKV, cur_sKV);
+        if constexpr (START_HEAD_DIM_TILE_IDX == 8) {
+            auto thr_tma = tma_K.rope.get_slice(_0{});
+            Tensor cur_gKV = thr_tma.partition_S(gKV.rope)(_, _0{}, _0{});
+            Tensor cur_sKV = thr_tma.partition_D(sKV.rope)(_, _0{}, _0{});
+            cute::copy(tma_K.rope.with(reinterpret_cast<typename TMABarrier::ValueType &>(barriers_K[START_HEAD_DIM_TILE_IDX]), 0, cute::TMA::CacheHintSm90::EVICT_FIRST), cur_gKV, cur_sKV);
+        } else {
+            auto thr_tma = tma_K.ckv.get_slice(_0{});
+            Tensor cur_gKV = thr_tma.partition_S(gKV.ckv)(_, _0{}, Int<START_HEAD_DIM_TILE_IDX>{});
+            Tensor cur_sKV = thr_tma.partition_D(sKV.ckv)(_, _0{}, Int<START_HEAD_DIM_TILE_IDX>{});
+            cute::copy(tma_K.ckv.with(reinterpret_cast<typename TMABarrier::ValueType &>(barriers_K[START_HEAD_DIM_TILE_IDX]), 0, cute::TMA::CacheHintSm90::EVICT_FIRST), cur_gKV, cur_sKV);
+        }
+
         if constexpr (START_HEAD_DIM_TILE_IDX+1 < END_HEAD_DIM_TILE_IDX) {
             launch_kv_tiles_copy_tma<START_HEAD_DIM_TILE_IDX+1, END_HEAD_DIM_TILE_IDX>(gKV, sKV, tma_K, barriers_K, idx_in_warpgroup);
         }
@@ -186,47 +194,50 @@ __forceinline__ __device__ void  qkt_gemm_one_tile_rQ(
 template<
     typename T, // Traits
     int PHASE_IDX,	// See comments in the code
-    typename Engine0, typename Layout0,
-    typename Engine1, typename Layout1,
+    typename CKV_ROPE_Q,
+    typename CKV_ROPE_KV,
     typename Engine2, typename Layout2,
     typename Engine3, typename Layout3
 > 
 __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
-    Tensor<Engine0, Layout0> &sQ,	// (BLOCK_SIZE_M, HEAD_DIM_K)
-    Tensor<Engine1, Layout1> &sKV,	// (PAGE_BLOCK_SIZE, HEAD_DIM_K)
+    CKV_ROPE_Q &sQ,	// (BLOCK_SIZE_M, CKV + ROPE)
+    CKV_ROPE_KV &sKV,	// (PAGE_BLOCK_SIZE, CKV + ROPE)
     Tensor<Engine2, Layout2> &rP,	// ((2, 2, 8), 1, 1)
-    Tensor<Engine3, Layout3> &rQ8,	// The 8-th tile of Q. We store it separately to leave some room for storing sP1
+    Tensor<Engine3, Layout3> &rQ8,	// The rope tile of sQ. We store it separately to leave some room for storing sP1
     TMABarrier* barriers,
     bool &cur_phase,
     int idx_in_warpgroup
 ) {
-    Tensor sQ_tiled = flat_divide(sQ, Shape<Int<T::BLOCK_SIZE_M>, _64>{})(_, _, _0{}, _);	// (BLOCK_SIZE_M, 64, 9)
-    Tensor sKV_tiled = flat_divide(sKV, Shape<Int<T::PAGE_BLOCK_SIZE>, _64>{})(_, _, _0{}, _);	// (PAGE_BLOCK_SIZE, 64, 9)
-    TiledMMA tiled_mma_sQ = (typename T::TiledMMA_QK_sQ){};
-    ThrMMA thr_mma_sQ = tiled_mma_sQ.get_slice(idx_in_warpgroup);
-    Tensor thr_mma_sQ_tiled = thr_mma_sQ.partition_fragment_A(sQ_tiled);	// (MMA, 1, 4, 9)
-    Tensor thr_mma_sKV_tiled = thr_mma_sQ.partition_fragment_B(sKV_tiled);	// (MMA, 1, 4, 9)
-    TiledMMA tiled_mma_rQ = (typename T::TiledMMA_QK_rQ){};
+    Tensor sQ_ckv_tiled = flat_divide(sQ.ckv, Shape<Int<T::BLOCK_SIZE_M>, _64>{})(_, _, _0{}, _);	// (BLOCK_SIZE_M, 64, 8)
+    Tensor sKV_ckv_tiled = flat_divide(sKV.ckv, Shape<Int<T::PAGE_BLOCK_SIZE>, _64>{})(_, _, _0{}, _);	// (PAGE_BLOCK_SIZE, 64, 8)
+    TiledMMA tiled_mma_ckv = (typename T::TiledMMA_QK::CKV){};
+    ThrMMA thr_mma_ckv = tiled_mma_ckv.get_slice(idx_in_warpgroup);
+    Tensor thr_mma_ckv_Q_tiled = thr_mma_ckv.partition_fragment_A(sQ_ckv_tiled);	// (MMA, 1, 4, 8)
+    Tensor thr_mma_ckv_KV_tiled = thr_mma_ckv.partition_fragment_B(sKV_ckv_tiled);	// (MMA, 1, 4, 8)
+
+    TiledMMA tiled_mma_rope = (typename T::TiledMMA_QK::ROPE_RS){};
+    ThrMMA thr_mma_rope = tiled_mma_rope.get_slice(idx_in_warpgroup);
+    Tensor thr_mma_rope_KV_tiled = thr_mma_rope.partition_fragment_B(sKV.rope);	// (MMA, 1, 4)
 
     #define QKT_GEMM_ONE_TILE(TILE_IDX) \
         if constexpr(TILE_IDX != 8) { \
-            qkt_gemm_one_tile_sQ(tiled_mma_sQ, thr_mma_sQ_tiled(_, _, _, Int<TILE_IDX>{}), thr_mma_sKV_tiled(_, _, _, Int<TILE_IDX>{}), rP, barriers + TILE_IDX, cur_phase, idx_in_warpgroup); \
+            qkt_gemm_one_tile_sQ(tiled_mma_ckv, thr_mma_ckv_Q_tiled(_, _, _, Int<TILE_IDX>{}), thr_mma_ckv_KV_tiled(_, _, _, Int<TILE_IDX>{}), rP, barriers + TILE_IDX, cur_phase, idx_in_warpgroup); \
         } else { \
-            qkt_gemm_one_tile_rQ(tiled_mma_rQ, rQ8, thr_mma_sKV_tiled(_, _, _, Int<TILE_IDX>{}), rP, barriers + TILE_IDX, cur_phase, idx_in_warpgroup); \
+            qkt_gemm_one_tile_rQ(tiled_mma_rope, rQ8, thr_mma_rope_KV_tiled, rP, barriers + TILE_IDX, cur_phase, idx_in_warpgroup); \
         }
 
     if constexpr (PHASE_IDX == 0) {
         // In PHASE-0, warpgroup 0 calculates Q K^T for the first 4 tiles
-        tiled_mma_sQ.accumulate_ = GMMA::ScaleOut::Zero;
-        tiled_mma_rQ.accumulate_ = GMMA::ScaleOut::One;
+        tiled_mma_ckv.accumulate_ = GMMA::ScaleOut::Zero;
+        tiled_mma_rope.accumulate_ = GMMA::ScaleOut::One;
         QKT_GEMM_ONE_TILE(0);
         QKT_GEMM_ONE_TILE(1);
         QKT_GEMM_ONE_TILE(2);
         QKT_GEMM_ONE_TILE(3);
     } else if constexpr (PHASE_IDX == 1) {
         // In PHASE-1, warpgroup 1 calculates Q K^T for all the 9 tiles
-        tiled_mma_sQ.accumulate_ = GMMA::ScaleOut::Zero;
-        tiled_mma_rQ.accumulate_ = GMMA::ScaleOut::One;
+        tiled_mma_ckv.accumulate_ = GMMA::ScaleOut::Zero;
+        tiled_mma_rope.accumulate_ = GMMA::ScaleOut::One;
         QKT_GEMM_ONE_TILE(4);
         QKT_GEMM_ONE_TILE(5);
         QKT_GEMM_ONE_TILE(6);
@@ -240,8 +251,8 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
     } else {
         // In PHASE-2, warpgroup 0 calculates Q K^T for the last 5 tiles
         static_assert(PHASE_IDX == 2);
-        tiled_mma_sQ.accumulate_ = GMMA::ScaleOut::One;
-        tiled_mma_rQ.accumulate_ = GMMA::ScaleOut::One;
+        tiled_mma_ckv.accumulate_ = GMMA::ScaleOut::One;
+        tiled_mma_rope.accumulate_ = GMMA::ScaleOut::One;
         QKT_GEMM_ONE_TILE(4);
         QKT_GEMM_ONE_TILE(5);
         QKT_GEMM_ONE_TILE(6);
@@ -254,21 +265,30 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
 
 template<
     typename T,
-    typename Engine0, typename Layout0,
-    typename Engine1, typename Layout1,
+    typename CKV_ROPE_Q,
+    typename CKV_ROPE_KV,
     typename Engine2, typename Layout2
 > 
 __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm_no_pipeline(
-    Tensor<Engine0, Layout0> &sQ,	// (BLOCK_SIZE_M, HEAD_DIM_K)
-    Tensor<Engine1, Layout1> &sKV,	// (BLOCK_SIZE_M, HEAD_DIM_K)
+    CKV_ROPE_Q &sQ,	// (BLOCK_SIZE_M, CKV + ROPE)
+    CKV_ROPE_KV &sKV,	// (BLOCK_SIZE_M, CKV + ROPE)
     Tensor<Engine2, Layout2> &rP,	// ((2, 2, 8), 1, 1)
     int idx_in_warpgroup
 ) {
-    TiledMMA tiled_mma = (typename T::TiledMMA_QK_sQ){};
-    ThrMMA thr_mma = tiled_mma.get_slice(idx_in_warpgroup);
-    Tensor thr_mma_sQ = thr_mma.partition_fragment_A(sQ);	// (MMA, 1, 576/16=36)
-    Tensor thr_mma_sKV = thr_mma.partition_fragment_B(sKV);	// (MMA, 1, 576/16=36)
-    gemm<true, -1>(tiled_mma, thr_mma_sQ, thr_mma_sKV, rP);
+    {
+        TiledMMA tiled_mma = (typename T::TiledMMA_QK::CKV){};
+        ThrMMA thr_mma = tiled_mma.get_slice(idx_in_warpgroup);
+        Tensor thr_mma_sQ = thr_mma.partition_fragment_A(sQ.ckv);	// (MMA, 1, 512/16=32)
+        Tensor thr_mma_sKV = thr_mma.partition_fragment_B(sKV.ckv);	// (MMA, 1, 512/16=32)
+        gemm<true, -1>(tiled_mma, thr_mma_sQ, thr_mma_sKV, rP);
+    }
+    {
+        TiledMMA tiled_mma = (typename T::TiledMMA_QK::ROPE_SS){};
+        ThrMMA thr_mma = tiled_mma.get_slice(idx_in_warpgroup);
+        Tensor thr_mma_sQ = thr_mma.partition_fragment_A(sQ.rope);	// (MMA, 1, 64/16=4)
+        Tensor thr_mma_sKV = thr_mma.partition_fragment_B(sKV.rope);	// (MMA, 1, 64/16=4)
+        gemm<false, -1>(tiled_mma, thr_mma_sQ, thr_mma_sKV, rP);
+    }
 }
 
 
@@ -486,7 +506,7 @@ __forceinline__ __device__ void save_rPb_to_sP(
 ) {
     auto r2s_copy = make_tiled_copy_C(
         Copy_Atom<SM90_U32x4_STSM_N, typename T::InputT>{},
-        (typename T::TiledMMA_QK_sQ){}
+        (typename T::TiledMMA_QK::CKV){}
     );
     ThrCopy thr_copy = r2s_copy.get_slice(idx_in_warpgroup);
     Tensor thr_copy_rPb = thr_copy.retile_S(rPb);
@@ -684,26 +704,38 @@ __forceinline__ __device__ void store_o(
 
 template<
     typename T,
-    typename TmaParams, typename Tensor0
+    typename TmaParams, typename CKV_ROPE
 >
 __forceinline__ __device__ void launch_q_copy(
     TmaParams const &tma_params,
     int batch_idx,
     int m_block_idx,
     int k_head_idx,
-    Tensor0 &sQ,
-    TMABarrier* barrier_Q
+    CKV_ROPE &sQ,
+    TMABarrierPair* barrier_Q
 ) {
     if (threadIdx.x == 0) {
-        Tensor tma_gQ = tma_params.tma_Q.get_tma_tensor(tma_params.shape_Q)(_, _, k_head_idx, batch_idx);	// (seqlen_q, HEAD_DIM)
-        auto thr_tma = tma_params.tma_Q.get_slice(_0{});
-        Tensor my_tma_gQ = flat_divide(tma_gQ, Shape<Int<T::BLOCK_SIZE_M>, Int<T::HEAD_DIM_K>>{})(_, _, m_block_idx, _0{});
+        Tensor tma_gQ = tma_params.tma_Q.ckv.get_tma_tensor(tma_params.tma_Q.shape_ckv)(_, _, k_head_idx, batch_idx);	// (seqlen_q, CKV)
+        auto thr_tma = tma_params.tma_Q.ckv.get_slice(_0{});
+        Tensor my_tma_gQ = flat_divide(tma_gQ, Shape<Int<T::BLOCK_SIZE_M>, Int<T::CKV>>{})(_, _, m_block_idx, _0{});
         cute::copy(
-            tma_params.tma_Q.with(reinterpret_cast<typename TMABarrier::ValueType &>(*barrier_Q), 0, cute::TMA::CacheHintSm90::EVICT_FIRST),
+            tma_params.tma_Q.ckv.with(reinterpret_cast<typename TMABarrier::ValueType &>(barrier_Q->ckv), 0, cute::TMA::CacheHintSm90::EVICT_FIRST),
             thr_tma.partition_S(my_tma_gQ),
-            thr_tma.partition_D(sQ)
+            thr_tma.partition_D(sQ.ckv)
         );
-        barrier_Q->arrive_and_expect_tx(64*576*2);
+        barrier_Q->ckv.arrive_and_expect_tx(64*512*2);
+    }
+
+    if (threadIdx.x == 1) {
+        Tensor tma_gQ = tma_params.tma_Q.rope.get_tma_tensor(tma_params.tma_Q.shape_rope)(_, _, k_head_idx, batch_idx);	// (seqlen_q, ROPE)
+        auto thr_tma = tma_params.tma_Q.rope.get_slice(_0{});
+        Tensor my_tma_gQ = flat_divide(tma_gQ, Shape<Int<T::BLOCK_SIZE_M>, Int<T::ROPE>>{})(_, _, m_block_idx, _0{});
+        cute::copy(
+            tma_params.tma_Q.rope.with(reinterpret_cast<typename TMABarrier::ValueType &>(barrier_Q->rope), 0, cute::TMA::CacheHintSm90::EVICT_FIRST),
+            thr_tma.partition_S(my_tma_gQ),
+            thr_tma.partition_D(sQ.rope)
+        );
+        barrier_Q->rope.arrive_and_expect_tx(64*64*2);
     }
 }
 
@@ -724,10 +756,9 @@ template<
     bool IS_BLK0_LAST,	// "BLK0" means block_idx+0, "BLK1" means block_idx+1, ...
     bool IS_BLK1_LAST,
     typename TMAParams,
-    typename Engine0, typename Layout0,
-    typename Engine1, typename Layout1,
-    typename Engine2, typename Layout2,
-    typename Engine3, typename Layout3,
+    typename CKV_ROPE_G_K,
+    typename CKV_ROPE_Q,
+    typename CKV_ROPE_K,
     typename Engine4, typename Layout4,
     typename Engine5, typename Layout5,
     typename Engine6, typename Layout6,
@@ -738,10 +769,10 @@ template<
     typename Engine11, typename Layout11
 >
 __forceinline__ __device__ void wg0_subroutine(
-    Tensor<Engine0, Layout0> &tma_gK,
-    Tensor<Engine1, Layout1> &sQ,
-    Tensor<Engine2, Layout2> &sK0,
-    Tensor<Engine3, Layout3> &sK1,
+    CKV_ROPE_G_K &tma_gK,
+    CKV_ROPE_Q &sQ,
+    CKV_ROPE_K &sK0,
+    CKV_ROPE_K &sK1,
     Tensor<Engine4, Layout4> &sP0,
     Tensor<Engine5, Layout5> &sP1,
     Tensor<Engine6, Layout6> &sM,
@@ -768,8 +799,8 @@ __forceinline__ __device__ void wg0_subroutine(
     int nxt_block0_index = GET_BLOCK_INDEX(block_idx+2);
     int nxt_block1_index = GET_BLOCK_INDEX(block_idx+3);
 
-    Tensor sV0L = get_half_V<T, 0>(sK0);
-    Tensor sV1L = get_half_V<T, 0>(sK1);
+    Tensor sV0L = get_half_V<T, 0>(sK0.ckv);
+    Tensor sV1L = get_half_V<T, 0>(sK1.ckv);
 
     Tensor rPb = make_tensor<T::InputT>(Shape<Shape<_2, _2, _2>, _1, _4>{});
     // Calc P0 = softmax(P0)
@@ -836,10 +867,9 @@ template<
     bool IS_BLK1_LAST,
     bool IS_BLK2_LAST,
     typename TMAParams,
-    typename Engine0, typename Layout0,
-    typename Engine1, typename Layout1,
-    typename Engine2, typename Layout2,
-    typename Engine3, typename Layout3,
+    typename CKV_ROPE_G_K,
+    typename CKV_ROPE_Q,
+    typename CKV_ROPE_K,
     typename Engine4, typename Layout4,
     typename Engine5, typename Layout5,
     typename Engine6, typename Layout6,
@@ -850,10 +880,10 @@ template<
     typename Engine11, typename Layout11
 >
 __forceinline__ __device__ void wg1_subroutine(
-    Tensor<Engine0, Layout0> &tma_gK,
-    Tensor<Engine1, Layout1> &sQ,
-    Tensor<Engine2, Layout2> &sK0,
-    Tensor<Engine3, Layout3> &sK1,
+    CKV_ROPE_G_K &tma_gK,
+    CKV_ROPE_Q &sQ,
+    CKV_ROPE_K &sK0,
+    CKV_ROPE_K &sK1,
     Tensor<Engine4, Layout4> &sP0,
     Tensor<Engine5, Layout5> &sP1,
     Tensor<Engine6, Layout6> &sM,
@@ -881,8 +911,8 @@ __forceinline__ __device__ void wg1_subroutine(
 
     Tensor rP1b = make_tensor<T::InputT>(Shape<Shape<_2, _2, _2>, _1, _4>{});
     
-    Tensor sV0R = get_half_V<T, 1>(sK0);
-    Tensor sV1R = get_half_V<T, 1>(sK1);
+    Tensor sV0R = get_half_V<T, 1>(sK0.ckv);
+    Tensor sV1R = get_half_V<T, 1>(sK1.ckv);
 
     // Wait for rP1 and warpgroup 0, run bunch 1, notify warpgroup 0
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sScale0Ready);
@@ -976,33 +1006,39 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
     extern __shared__ char wksp_buf[];
     using SharedMemoryPlan = typename T::SharedMemoryPlan;
     SharedMemoryPlan &plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
-    Tensor sQ = make_tensor(make_smem_ptr(plan.smem_sQ.data()), (typename T::SmemLayoutQ){});
-    Tensor sK0 = make_tensor(make_smem_ptr(plan.smem_sK0.data()), (typename T::SmemLayoutK){});
-    Tensor sK1 = make_tensor(make_smem_ptr(plan.smem_sK1.data()), (typename T::SmemLayoutK){});
+    auto sQ = get_ckv_rope<typename T::InputT, typename T::SmemLayoutQ>(plan.smem_sQ.ckv.data(), plan.smem_sQ.rope.data());
+    auto sK0 = get_ckv_rope<typename T::InputT, typename T::SmemLayoutK>(plan.smem_sK0.ckv.data(), plan.smem_sK0.rope.data());
+    auto sK1 = get_ckv_rope<typename T::InputT, typename T::SmemLayoutK>(plan.smem_sK1.ckv.data(), plan.smem_sK1.rope.data());
     Tensor sP0 = make_tensor(make_smem_ptr(plan.smem_sP0.data()), (typename T::SmemLayoutP0){});
-    Tensor sP1 = flat_divide(sQ, Shape<Int<T::BLOCK_SIZE_M>, Int<T::PAGE_BLOCK_SIZE>>{})(_, _, _0{}, _8{}); // Overlap with sQ's 8-th tile
+    Tensor sP1 = flat_divide(sQ.rope, Shape<Int<T::BLOCK_SIZE_M>, Int<T::PAGE_BLOCK_SIZE>>{})(_, _, _0{}, _0{}); // Overlap with sQ's rope tile
     Tensor sM = make_tensor(make_smem_ptr(plan.smem_sM.data()), make_shape(Int<T::BLOCK_SIZE_M>{}));
     Tensor sL_reduction_wksp = make_tensor(make_smem_ptr(plan.sL_reduction_wksp.data()), make_shape(Int<2*T::BLOCK_SIZE_M>{}));
     Tensor sScale0 = make_tensor(make_smem_ptr(plan.smem_sScale0.data()), make_shape(Int<T::BLOCK_SIZE_M>{}));
     Tensor sScale1 = make_tensor(make_smem_ptr(plan.smem_sScale1.data()), make_shape(Int<T::BLOCK_SIZE_M>{}));
-    char* sO_addr = (char*)plan.smem_sK0.data();	// Overlap with sK0 and sK1
+    char* sO_addr = (char*)plan.smem_sK0.ckv.data();	// Overlap with sK0 and sK1
     
     // Prefetch TMA descriptors
     if (threadIdx.x == 0) {
-        cute::prefetch_tma_descriptor(tma_params.tma_Q.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(tma_params.tma_K.get_tma_descriptor());
+        cute::prefetch_tma_descriptor(tma_params.tma_Q.ckv.get_tma_descriptor());
+        cute::prefetch_tma_descriptor(tma_params.tma_Q.rope.get_tma_descriptor());
+        cute::prefetch_tma_descriptor(tma_params.tma_K.ckv.get_tma_descriptor());
+        cute::prefetch_tma_descriptor(tma_params.tma_K.rope.get_tma_descriptor());
         cute::prefetch_tma_descriptor(tma_params.tma_O.get_tma_descriptor());
     }
 
     // Define TMA stuffs
-    Tensor tma_gK = tma_params.tma_K.get_tma_tensor(tma_params.shape_K)(_, _, k_head_idx, _);
+    Tensor tma_gK_ckv = tma_params.tma_K.ckv.get_tma_tensor(tma_params.tma_K.shape_ckv)(_, _, k_head_idx, _);
+    Tensor tma_gK_rope = tma_params.tma_K.rope.get_tma_tensor(tma_params.tma_K.shape_rope)(_, _, k_head_idx, _);
+    CKV_ROPE<decltype(tma_gK_ckv), decltype(tma_gK_rope)> tma_gK{tma_gK_ckv, tma_gK_rope};
+
     TMABarrier* barriers_K0 = plan.barriers_K0;
     TMABarrier* barriers_K1 = plan.barriers_K1;
-    TMABarrier* barrier_Q = &(plan.barrier_Q);
+    TMABarrierPair* barrier_Q = &(plan.barrier_Q);
 
     // Initialize TMA barriers
     if (threadIdx.x == 0) {
-        barrier_Q->init(1);
+        barrier_Q->ckv.init(1);
+        barrier_Q->rope.init(1);
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < 9; ++i) {
             barriers_K0[i].init(1);
@@ -1101,11 +1137,12 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
         }
 
         // Wait for Q
-        barrier_Q->wait(cur_phase_Q);
+        barrier_Q->ckv.wait(cur_phase_Q);
+        barrier_Q->rope.wait(cur_phase_Q);
         cur_phase_Q ^= 1;
 
         Tensor rQ8 = make_tensor<InputT>(Shape<Shape<_2, _2, _2>, _1, _4>{});
-        retrieve_rP_from_sP<T>(rQ8, local_tile(sQ, Shape<_64, _64>{}, Coord<_0, _8>{}), idx_in_warpgroup);
+        retrieve_rP_from_sP<T>(rQ8, sQ.rope, idx_in_warpgroup);
 
         if (warpgroup_idx == 0) {
             // Warpgroup 0
@@ -1273,28 +1310,50 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
 template<typename InputT>
 void run_flash_splitkv_mla_kernel(Flash_fwd_mla_params &params, cudaStream_t stream) {
     using T = Traits<InputT>;
-    auto shape_Q = make_shape(params.q_seq_per_hk, params.d, params.h_k, params.b);
-    auto tma_Q = cute::make_tma_copy(
+    auto shape_Q_ckv = make_shape(params.q_seq_per_hk, params.d_v, params.h_k, params.b);
+    auto tma_Q_ckv = cute::make_tma_copy(
         SM90_TMA_LOAD{},
         make_tensor(
             make_gmem_ptr((InputT*)params.q_ptr),
             make_layout(
-                shape_Q,
+                shape_Q_ckv,
                 make_stride(params.q_row_stride, _1{}, params.q_head_stride, params.q_batch_stride)
             )
         ),
         tile_to_shape(
             GMMA::Layout_K_SW128_Atom<InputT>{},
-            Shape<Int<T::BLOCK_SIZE_M>, Int<T::HEAD_DIM_K>>{}
+            Shape<Int<T::BLOCK_SIZE_M>, Int<T::CKV>>{}
         )
     );
-    auto shape_K = make_shape(Int<T::PAGE_BLOCK_SIZE>{}, Int<T::HEAD_DIM_K>{}, params.h_k, params.num_blocks);
-    auto tma_K = cute::make_tma_copy(
+    auto shape_Q_rope = make_shape(params.q_seq_per_hk, params.d - params.d_v, params.h_k, params.b);
+    auto tma_Q_rope = cute::make_tma_copy(
+        SM90_TMA_LOAD{},
+        make_tensor(
+            make_gmem_ptr((InputT*)params.q_ptr + params.d_v),
+            make_layout(
+                shape_Q_rope,
+                make_stride(params.q_row_stride, _1{}, params.q_head_stride, params.q_batch_stride)
+            )
+        ),
+        tile_to_shape(
+            GMMA::Layout_K_SW128_Atom<InputT>{},
+            Shape<Int<T::BLOCK_SIZE_M>, Int<T::ROPE>>{}
+        )
+    );
+    TMAPair<decltype(shape_Q_ckv), decltype(tma_Q_ckv), decltype(shape_Q_rope), decltype(tma_Q_rope)> tma_Q{
+        shape_Q_ckv,
+        tma_Q_ckv,
+        shape_Q_rope,
+        tma_Q_rope
+    };
+
+    auto shape_K_ckv = make_shape(Int<T::PAGE_BLOCK_SIZE>{}, Int<T::CKV>{}, params.h_k, params.num_blocks);
+    auto tma_K_ckv = cute::make_tma_copy(
         SM90_TMA_LOAD{},
         make_tensor(
             make_gmem_ptr((InputT*)params.k_ptr),
             make_layout(
-                shape_K,
+                shape_K_ckv,
                 make_stride(params.k_row_stride, _1{}, params.k_head_stride, params.k_batch_stride)
             )
         ),
@@ -1302,10 +1361,35 @@ void run_flash_splitkv_mla_kernel(Flash_fwd_mla_params &params, cudaStream_t str
             GMMA::Layout_K_SW128_Atom<InputT>{},
             Layout<
                 Shape<Int<T::PAGE_BLOCK_SIZE>, Int<64>>,
-                Stride<Int<T::HEAD_DIM_K>, _1>
+                Stride<Int<T::CKV>, _1>
             >{}
         )
     );
+    auto shape_K_rope = make_shape(Int<T::PAGE_BLOCK_SIZE>{}, Int<T::ROPE>{}, params.h_k, params.num_blocks);
+    auto tma_K_rope = cute::make_tma_copy(
+        SM90_TMA_LOAD{},
+        make_tensor(
+            make_gmem_ptr((InputT*)params.k_ptr + params.d_v),
+            make_layout(
+                shape_K_rope,
+                make_stride(params.k_row_stride, _1{}, params.k_head_stride, params.k_batch_stride)
+            )
+        ),
+        tile_to_shape(
+            GMMA::Layout_K_SW128_Atom<InputT>{},
+            Layout<
+                Shape<Int<T::PAGE_BLOCK_SIZE>, Int<64>>,
+                Stride<Int<T::ROPE>, _1>
+            >{}
+        )
+    );
+    TMAPair<decltype(shape_K_ckv), decltype(tma_K_ckv), decltype(shape_K_rope), decltype(tma_K_rope)> tma_K{
+        shape_K_ckv,
+        tma_K_ckv,
+        shape_K_rope,
+        tma_K_rope
+    };
+
     auto shape_O = make_shape(params.q_seq_per_hk, params.d_v, params.h_k, params.b);
     auto tma_O = cute::make_tma_copy(
         SM90_TMA_STORE{},
@@ -1321,9 +1405,9 @@ void run_flash_splitkv_mla_kernel(Flash_fwd_mla_params &params, cudaStream_t str
             Shape<Int<T::BLOCK_SIZE_M>, Int<T::HEAD_DIM_V>>{}
         )
     );
-    TmaParams<decltype(shape_Q), decltype(tma_Q), decltype(shape_K), decltype(tma_K), decltype(shape_O), decltype(tma_O)> tma_params = {
-        shape_Q, tma_Q,
-        shape_K, tma_K,
+    TmaParams<decltype(tma_Q), decltype(tma_K), decltype(shape_O), decltype(tma_O)> tma_params = {
+        tma_Q,
+        tma_K,
         shape_O, tma_O
     };
     auto mla_kernel = &flash_fwd_splitkv_mla_kernel<T, decltype(tma_params)>;
