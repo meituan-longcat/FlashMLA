@@ -207,7 +207,7 @@ mha_fwd_kvcache_mla(
     softmax_lse = softmax_lse.view({batch_size, num_heads_k, seqlen_q_ori, num_q_heads_per_hk}).transpose(2, 3)
             .reshape({batch_size, num_heads_q, seqlen_q_ori});
 
-    return {out, softmax_lse, out_accum, softmax_lse_accum};
+    return {out, softmax_lse};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
