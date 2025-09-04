@@ -99,7 +99,7 @@ def test_flash_mla(b, s_q, mean_sk, h_q, h_kv, d, dv, causal, varlen):
             lse[i] = LSE
         return out, lse
 
-    out_flash, lse_flash = flash_mla()
+    out_flash, lse_flash, _, _ = flash_mla()
     out_torch, lse_torch = ref_mla()
     cal_diff(out_flash, out_torch, "out")
     cal_diff(lse_flash, lse_torch, "lse")

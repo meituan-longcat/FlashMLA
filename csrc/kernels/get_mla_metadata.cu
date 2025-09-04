@@ -11,7 +11,7 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
     int *tile_scheduler_metadata_ptr = params.tile_scheduler_metadata_ptr;
     int *num_splits_ptr = params.num_splits_ptr;
     int batch_size = params.batch_size;
-    int block_size_n = params.block_size_n;
+    int page_block_size = params.page_block_size;
     int fixed_overhead_num_blocks = params.fixed_overhead_num_blocks;
     int num_sm_parts = params.num_sm_parts;
 
@@ -21,7 +21,7 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
 
     int total_num_blocks = 0;
     for (int i = threadIdx.x; i < batch_size; i += 32) {
-        int num_blocks = cutlass::ceil_div(seqlens_k_ptr[i], block_size_n);
+        int num_blocks = cutlass::ceil_div(seqlens_k_ptr[i], page_block_size);
         total_num_blocks += num_blocks + fixed_overhead_num_blocks;
         num_blocks_shared[i] = num_blocks;
     }
@@ -38,7 +38,7 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
         for (int i = 0; i < num_sm_parts; ++i) {
             int tile_scheduler_metadata0[4], tile_scheduler_metadata1;
             tile_scheduler_metadata0[0] = now_idx;
-            tile_scheduler_metadata0[1] = now_block * block_size_n;
+            tile_scheduler_metadata0[1] = now_block * page_block_size;
             tile_scheduler_metadata1 = now_n_split_idx;
             int remain_payload = payload;
             while (now_idx < batch_size) {
@@ -61,7 +61,7 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
                 }
             }
             tile_scheduler_metadata0[2] = now_block > 0 ? now_idx : now_idx - 1;
-            tile_scheduler_metadata0[3] = now_block > 0 ? now_block * block_size_n : seqlens_k_ptr[now_idx - 1];
+            tile_scheduler_metadata0[3] = now_block > 0 ? now_block * page_block_size : seqlens_k_ptr[now_idx - 1];
             *reinterpret_cast<int4 *>(tile_scheduler_metadata_ptr + i * TileSchedulerMetaDataSize) = *reinterpret_cast<int4 *>(tile_scheduler_metadata0);
             tile_scheduler_metadata_ptr[i * TileSchedulerMetaDataSize + 4] = tile_scheduler_metadata1;
         }

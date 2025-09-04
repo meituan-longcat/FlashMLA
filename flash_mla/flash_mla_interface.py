@@ -52,7 +52,7 @@ def flash_mla_with_kvcache(
     """
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
-    out, softmax_lse = flash_mla_cuda.fwd_kvcache_mla(
+    out, softmax_lse, out_accum, softmax_lse_accum = flash_mla_cuda.fwd_kvcache_mla(
         q,
         k_cache,
         head_dim_v,
@@ -63,4 +63,4 @@ def flash_mla_with_kvcache(
         tile_scheduler_metadata,
         num_splits,
     )
-    return out, softmax_lse
+    return out, softmax_lse, out_accum, softmax_lse_accum

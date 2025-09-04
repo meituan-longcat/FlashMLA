@@ -52,7 +52,7 @@ struct Mla_metadata_params {
     int *__restrict__ tile_scheduler_metadata_ptr;
     int *__restrict__ num_splits_ptr;
     int batch_size;
-    int block_size_n;
+    int page_block_size;
     int fixed_overhead_num_blocks;
     int num_sm_parts;
 };

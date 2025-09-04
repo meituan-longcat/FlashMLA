@@ -36,7 +36,8 @@ get_mla_metadata(
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
     int sm_count = dprops->multiProcessorCount;
-    int num_sm_parts = sm_count / num_heads_k / cutlass::ceil_div(num_heads_per_head_k, Config::BLOCK_SIZE_M);
+    int BLOCK_SIZE_N = 16;
+    int num_sm_parts = sm_count / num_heads_k / cutlass::ceil_div(num_heads_per_head_k, BLOCK_SIZE_N);
 
     auto tile_scheduler_metadata = torch::empty({num_sm_parts, TileSchedulerMetaDataSize}, options);
     auto num_splits = torch::empty({batch_size + 1}, options);
@@ -50,7 +51,7 @@ get_mla_metadata(
     params.tile_scheduler_metadata_ptr = tile_scheduler_metadata_ptr;
     params.num_splits_ptr = num_splits_ptr;
     params.batch_size = batch_size;
-    params.block_size_n = Config::PAGE_BLOCK_SIZE;
+    params.page_block_size = Config::PAGE_BLOCK_SIZE;
     params.fixed_overhead_num_blocks = Config::FIXED_OVERHEAD_NUM_BLOCKS;
     params.num_sm_parts = num_sm_parts;
     run_get_mla_metadata_kernel(params, stream);
@@ -188,13 +189,13 @@ mha_fwd_kvcache_mla(
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(head_size_k == 576);
     if (q_dtype == torch::kBFloat16) {
-        run_flash_splitkv_mla_kernel<cutlass::bfloat16_t>(params, stream);
+        run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 16>(params, stream);
         run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
     } else if (q_dtype == torch::kHalf) {
 #ifdef FLASH_MLA_DISABLE_FP16
         TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
 #else
-        run_flash_splitkv_mla_kernel<cutlass::half_t>(params, stream);
+        run_flash_splitkv_mla_kernel<cutlass::half_t, 16>(params, stream);
         run_flash_mla_combine_kernel<cutlass::half_t>(params, stream);
 #endif
     } else {
@@ -206,7 +207,7 @@ mha_fwd_kvcache_mla(
     softmax_lse = softmax_lse.view({batch_size, num_heads_k, seqlen_q_ori, num_q_heads_per_hk}).transpose(2, 3)
             .reshape({batch_size, num_heads_q, seqlen_q_ori});
 
-    return {out, softmax_lse};
+    return {out, softmax_lse, out_accum, softmax_lse_accum};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
