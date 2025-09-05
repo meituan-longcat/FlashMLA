@@ -203,7 +203,7 @@ template<
 __forceinline__ __device__ void warpgroup_cooperative_vp_gemm(
     Tensor<Engine0, Layout0> &sKV_half,	// (HEAD_DIM_V/2, PAGE_BLOCK_SIZE)
     Tensor<Engine1, Layout1> &sP,       // (BLOCK_N, PAGE_BLOCK_SIZE)
-    Tensor<Engine2, Layout2> &rO,	// ((2, 2, 4), X, 1)
+    Tensor<Engine2, Layout2> &rO,	// ((2, 2, X), 4, 1)
     int idx_in_warpgroup
 ) {
     TiledMMA tiled_mma = (typename T::TiledMMA_VP){};
@@ -663,7 +663,7 @@ template<
     typename Engine1, typename Layout1
 >
 __forceinline__ __device__ void store_o(
-    Tensor<Engine0, Layout0> &rO,	// ((2, 2, 4), X, 1)
+    Tensor<Engine0, Layout0> &rO,	// ((2, 2, X), 4, 1)
     Tensor<Engine1, Layout1> &gOorAccum,	// (BLOCK_SIZE_N, HEAD_DIM_V)
     float rL[NUM_LOCAL_COLS],
     char* sO_addr,
@@ -1506,8 +1506,12 @@ void run_flash_splitkv_mla_kernel(Flash_fwd_mla_params &params, cudaStream_t str
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
+template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 8>(Flash_fwd_mla_params &params, cudaStream_t stream);
 template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 16>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 32>(Flash_fwd_mla_params &params, cudaStream_t stream);
 
 #ifndef FLASH_MLA_DISABLE_FP16
+template void run_flash_splitkv_mla_kernel<cutlass::half_t, 8>(Flash_fwd_mla_params &params, cudaStream_t stream);
 template void run_flash_splitkv_mla_kernel<cutlass::half_t, 16>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::half_t, 32>(Flash_fwd_mla_params &params, cudaStream_t stream);
 #endif

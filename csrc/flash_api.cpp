@@ -19,6 +19,28 @@
 #define CHECK_DEVICE(x) TORCH_CHECK(x.is_cuda(), #x " must be on CUDA")
 #define CHECK_SHAPE(x, ...) TORCH_CHECK(x.sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
+#define BLOCK_SIZE_N_SWITCH(BLOCK_SIZE_N_, ...)                                               \
+[&] {                                                                                         \
+  if (BLOCK_SIZE_N_ == 8)                                                                     \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 8;                                                    \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  if (BLOCK_SIZE_N_ == 16)                                                                    \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 16;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ == 32)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 32;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else                                                                                        \
+  {                                                                                           \
+    throw std::runtime_error("Not supported BLOCK_SIZE_N: " + std::to_string(BLOCK_SIZE_N_)); \
+  }                                                                                           \
+}
 
 std::vector<at::Tensor>
 get_mla_metadata(
@@ -36,9 +58,12 @@ get_mla_metadata(
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
     int sm_count = dprops->multiProcessorCount;
-    int BLOCK_SIZE_N = 16;
-    int num_sm_parts = sm_count / num_heads_k / cutlass::ceil_div(num_heads_per_head_k, BLOCK_SIZE_N);
-
+    int num_sm_parts = 0;
+    BLOCK_SIZE_N_SWITCH(num_heads_per_head_k,
+        [&]() {
+            num_sm_parts = sm_count / num_heads_k / cutlass::ceil_div(num_heads_per_head_k, BLOCK_SIZE_N);
+        }
+    )();
     auto tile_scheduler_metadata = torch::empty({num_sm_parts, TileSchedulerMetaDataSize}, options);
     auto num_splits = torch::empty({batch_size + 1}, options);
     int *tile_scheduler_metadata_ptr = tile_scheduler_metadata.data_ptr<int>();
@@ -188,19 +213,24 @@ mha_fwd_kvcache_mla(
 
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(head_size_k == 576);
-    if (q_dtype == torch::kBFloat16) {
-        run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 16>(params, stream);
-        run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
-    } else if (q_dtype == torch::kHalf) {
-#ifdef FLASH_MLA_DISABLE_FP16
-        TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
-#else
-        run_flash_splitkv_mla_kernel<cutlass::half_t, 16>(params, stream);
-        run_flash_mla_combine_kernel<cutlass::half_t>(params, stream);
-#endif
-    } else {
-        TORCH_CHECK(false, "Unsupported tensor dtype for query");
-    }
+
+    BLOCK_SIZE_N_SWITCH(q_seq_per_hk,
+        [&]() {
+            if (q_dtype == torch::kBFloat16) {
+                run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, BLOCK_SIZE_N>(params, stream);
+                run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
+            } else if (q_dtype == torch::kHalf) {
+        #ifdef FLASH_MLA_DISABLE_FP16
+                TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
+        #else
+                run_flash_splitkv_mla_kernel<cutlass::half_t, BLOCK_SIZE_N>(params, stream);
+                run_flash_mla_combine_kernel<cutlass::half_t>(params, stream);
+        #endif
+            } else {
+                TORCH_CHECK(false, "Unsupported tensor dtype for query");
+            }
+        }
+    )();
 
     out = out.view({batch_size, seqlen_q_ori, num_q_heads_per_hk, num_heads_k, head_size_v}).transpose(2, 3)
             .reshape({batch_size, seqlen_q_ori, num_heads_q, head_size_v});
