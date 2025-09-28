@@ -26,14 +26,34 @@
     constexpr static int BLOCK_SIZE_N = 8;                                                    \
     return __VA_ARGS__();                                                                     \
   }                                                                                           \
-  if (BLOCK_SIZE_N_ == 16)                                                                    \
+  else if (BLOCK_SIZE_N_ == 16)                                                               \
   {                                                                                           \
     constexpr static int BLOCK_SIZE_N = 16;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ == 24)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 24;                                                   \
     return __VA_ARGS__();                                                                     \
   }                                                                                           \
   else if (BLOCK_SIZE_N_ == 32)                                                               \
   {                                                                                           \
     constexpr static int BLOCK_SIZE_N = 32;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ == 40)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 40;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ == 48)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 48;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ == 56)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 56;                                                   \
     return __VA_ARGS__();                                                                     \
   }                                                                                           \
   else                                                                                        \

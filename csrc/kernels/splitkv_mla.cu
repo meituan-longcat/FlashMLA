@@ -20,6 +20,19 @@ __forceinline__ __device__ int get_col_idx(int local_col_idx, int idx_in_warpgro
     return col_idx;
 }
 
+template<typename Register>
+__device__ __forceinline__ int get_i(const Register& r, int local_col_idx, int local_row_idx) {
+    int i = local_col_idx / 2 % decltype(size<0, 2>(r))::value * 4 + local_row_idx * 2 + local_col_idx % 2;
+    return i;
+}
+
+template<typename Register>
+__device__ __forceinline__ int get_k(const Register& r, int local_col_idx) {
+    int k = local_col_idx / 2 / decltype(size<0, 2>(r))::value;
+    return k;
+}
+
+
 // Adapted from https://github.com/Dao-AILab/flash-attention/blob/cdaf2de6e95cb05400959b5ab984f66e4c7df317/hopper/utils.h
 // * Copyright (c) 2024, Tri Dao.
 template <bool zero_init=false, typename Tensor0, typename Tensor1, typename Tensor2, typename TiledMma>
@@ -64,7 +77,7 @@ __forceinline__ __device__ void qkt_gemm_one_tile(
     TiledMMA &tiled_mma,
     Tensor<Engine0, Layout0> const &thr_mma_sKV_tile,	// (MMA, 1, 4)
     Tensor<Engine1, Layout1> const &thr_mma_sQ_tile,	// (MMA, 1, 4)
-    Tensor<Engine2, Layout2> &rP,	// ((2, 2, X), 1, 1)
+    Tensor<Engine2, Layout2> &rP,	// ((2, 2, X), 1, Y)
     TMABarrier* barrier,
     bool &cur_phase,
     int idx_in_warpgroup
@@ -103,7 +116,7 @@ template<
 __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
     CKV_ROPE_Q &sQ,	    // (BLOCK_SIZE_N, CKV + ROPE)
     CKV_ROPE_KV &sKV,	// (PAGE_BLOCK_SIZE, CKV + ROPE)
-    Tensor<Engine0, Layout0> &rP,	// ((2, 2, X), 1, 1)
+    Tensor<Engine0, Layout0> &rP,	// ((2, 2, X), 1, Y)
     TMABarrier* barriers,
     bool &cur_phase,
     int idx_in_warpgroup
@@ -173,7 +186,7 @@ template<
 __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm_no_pipeline(
     CKV_ROPE_Q &sQ,	    // (BLOCK_SIZE_N, CKV + ROPE)
     CKV_ROPE_KV &sKV,	// (PAGE_BLOCK_SIZE, CKV + ROPE)
-    Tensor<Engine0, Layout0> &rP,	// ((2, 2, X), 1, 1)
+    Tensor<Engine0, Layout0> &rP,	// ((2, 2, X), 1, Y)
     int idx_in_warpgroup
 ) {
     {
@@ -203,7 +216,7 @@ template<
 __forceinline__ __device__ void warpgroup_cooperative_vp_gemm(
     Tensor<Engine0, Layout0> &sKV_half,	// (HEAD_DIM_V/2, PAGE_BLOCK_SIZE)
     Tensor<Engine1, Layout1> &sP,       // (BLOCK_N, PAGE_BLOCK_SIZE)
-    Tensor<Engine2, Layout2> &rO,	// ((2, 2, X), 4, 1)
+    Tensor<Engine2, Layout2> &rO,	// ((2, 2, X), 4, Y)
     int idx_in_warpgroup
 ) {
     TiledMMA tiled_mma = (typename T::TiledMMA_VP){};
@@ -280,9 +293,9 @@ template<
     typename Engine5, typename Layout5
 >
 __forceinline__ __device__ void wg0_bunch_0(
-    Tensor<Engine0, Layout0> &rP0b,	// ((2, 2, X), 1, 1)
-    Tensor<Engine1, Layout1> &rP0,	// ((2, 2, X), 1, 1)
-    Tensor<Engine2, Layout2> &rO0,	// ((2, 2, X), 4, 1)
+    Tensor<Engine0, Layout0> &rP0b,	// ((2, 2, X), 1, Y)
+    Tensor<Engine1, Layout1> &rP0,	// ((2, 2, X), 1, Y)
+    Tensor<Engine2, Layout2> &rO0,	// ((2, 2, X), 4, Y)
     Tensor<Engine3, Layout3> &sScale0,	// (BLOCK_SIZE_N)
     Tensor<Engine4, Layout4> &sM,	    // (BLOCK_SIZE_N)
     Tensor<Engine5, Layout5> &warp_group_reduction_wksp_0,
@@ -345,13 +358,17 @@ __forceinline__ __device__ void wg0_bunch_0(
 
         CUTLASS_PRAGMA_UNROLL
         for (int local_row_idx = 0; local_row_idx < 2; local_row_idx++) {
-            int i = local_col_idx / 2 * 4 + local_row_idx * 2 + local_col_idx % 2;
+            {
+                int i = get_i(rO0, local_col_idx, local_row_idx);
+                int k = get_k(rO0, local_col_idx);
 
-            CUTLASS_PRAGMA_UNROLL
-            for (int j = 0; j < size<1>(rO0); j++) {
-                rO0(i, j, 0) *= r_scale_for_old[local_col_idx];
+                CUTLASS_PRAGMA_UNROLL
+                for (int j = 0; j < size<1>(rO0); j++) {
+                    rO0(i, j, k) *= r_scale_for_old[local_col_idx];
+                }
             }
 
+            int i = local_col_idx / 2 * 4 + local_row_idx * 2 + local_col_idx % 2;
             rP0(i) = exp2f(rP0(i) * scale_softmax_log2 - r_new_max[local_col_idx]);
             rP0b(i) = (typename T::InputT)rP0(i);
             cur_sum += rP0(i);
@@ -378,9 +395,9 @@ template<
     typename Engine6, typename Layout6
 >
 __forceinline__ __device__ void wg1_bunch_0(
-    Tensor<Engine0, Layout0> &rP1b,	// ((2, 2, X), 1, 1)
-    Tensor<Engine1, Layout1> &rP1,	// ((2, 2, X), 1, 1)
-    Tensor<Engine2, Layout2> &rO1,	// ((2, 2, X), 4, 1)
+    Tensor<Engine0, Layout0> &rP1b,	// ((2, 2, X), 1, Y)
+    Tensor<Engine1, Layout1> &rP1,	// ((2, 2, X), 1, Y)
+    Tensor<Engine2, Layout2> &rO1,	// ((2, 2, X), 4, Y)
     Tensor<Engine3, Layout3> &sScale1,	// (BLOCK_SIZE_N)
     Tensor<Engine4, Layout4> const &sScale0,	// (BLOCK_SIZE_N)
     Tensor<Engine5, Layout5> &sM,	// (BLOCK_SIZE_N) 与 wg0 共享, 避免与 wg0 竞争写, 通过什么进行的保护？
@@ -451,14 +468,16 @@ __forceinline__ __device__ void wg1_bunch_0(
 
         CUTLASS_PRAGMA_UNROLL
         for (int local_row_idx = 0; local_row_idx < 2; local_row_idx++) {
-            int i = local_col_idx / 2 * 4 + local_row_idx * 2 + local_col_idx % 2;
+            int i = get_i(rO1, local_col_idx, local_row_idx);
+            int k = get_k(rO1, local_col_idx);
 
             CUTLASS_PRAGMA_UNROLL
             for (int j = 0; j < size<1>(rO1); j++) {
-                rO1(i, j, 0) *= cur_scale_for_o1;
+                rO1(i, j, k) *= cur_scale_for_o1;
             }
 
             if constexpr (!IS_BLK0_LAST) {
+                int i = local_col_idx / 2 * 4 + local_row_idx * 2 + local_col_idx % 2;
                 rP1(i) = exp2f(rP1(i) * scale_softmax_log2 - r_new_max[local_col_idx]);
                 rP1b(i) = (typename T::InputT)rP1(i);
                 cur_sum += rP1(i);
@@ -503,8 +522,8 @@ template<
 >
 __forceinline__ __device__ void wg0_scale_rP0(
     Tensor<Engine0, Layout0> const &sScale1,	// (BLOCK_N)
-    Tensor<Engine1, Layout1> const &rP0,		// ((2, 2, X), 1, 1)
-    Tensor<Engine2, Layout2> &rP0b,		        // ((2, 2, X), 1, 1)
+    Tensor<Engine1, Layout1> const &rP0,		// ((2, 2, X), 1, Y)
+    Tensor<Engine2, Layout2> &rP0b,		        // ((2, 2, X), 1, Y)
     int idx_in_warpgroup
 ) {
     CUTLASS_PRAGMA_UNROLL
@@ -514,8 +533,10 @@ __forceinline__ __device__ void wg0_scale_rP0(
 
         CUTLASS_PRAGMA_UNROLL
         for (int local_row_idx = 0; local_row_idx < 2; local_row_idx++) {
-            int i = local_col_idx / 2 * 4 + local_row_idx * 2 + local_col_idx % 2;
-            rP0b(i, 0, 0) = (typename T::InputT)(rP0(i, 0, 0) * scale_factor);
+            int i = get_i(rP0, local_col_idx, local_row_idx);
+            int k = get_k(rP0, local_col_idx);
+
+            rP0b(i, 0, k) = (typename T::InputT)(rP0(i, 0, k) * scale_factor);
         }
     }
 }
@@ -528,7 +549,7 @@ template<
     typename Engine1, typename Layout1
 >
 __forceinline__ __device__ void wg0_rescale_rO0(
-    Tensor<Engine0, Layout0> &rO0,    // ((2, 2, X), 4, 1)
+    Tensor<Engine0, Layout0> &rO0,    // ((2, 2, X), 4, Y)
     Tensor<Engine1, Layout1> &sScale1,
     float rL[NUM_LOCAL_COLS],
     int idx_in_warpgroup
@@ -540,10 +561,12 @@ __forceinline__ __device__ void wg0_rescale_rO0(
 
         CUTLASS_PRAGMA_UNROLL
         for (int local_row_idx = 0; local_row_idx < 2; local_row_idx++) {
-            int i = local_col_idx / 2 * 4 + local_row_idx * 2 + local_col_idx % 2;
+            int i = get_i(rO0, local_col_idx, local_row_idx);
+            int k = get_k(rO0, local_col_idx);
+
             CUTLASS_PRAGMA_UNROLL
             for (int j = 0; j < size<1>(rO0); j++) {
-                rO0(i, j, 0) *= scale_factor;
+                rO0(i, j, k) *= scale_factor;
             }
         }
 
@@ -663,7 +686,7 @@ template<
     typename Engine1, typename Layout1
 >
 __forceinline__ __device__ void store_o(
-    Tensor<Engine0, Layout0> &rO,	// ((2, 2, X), 4, 1)
+    Tensor<Engine0, Layout0> &rO,	// ((2, 2, X), 4, Y)
     Tensor<Engine1, Layout1> &gOorAccum,	// (BLOCK_SIZE_N, HEAD_DIM_V)
     float rL[NUM_LOCAL_COLS],
     char* sO_addr,
@@ -684,10 +707,12 @@ __forceinline__ __device__ void store_o(
         for (int local_col_idx = 0; local_col_idx < NUM_LOCAL_COLS; ++local_col_idx) {
             CUTLASS_PRAGMA_UNROLL
             for (int local_row_idx = 0; local_row_idx < 2; local_row_idx++) {
-                int i = local_col_idx / 2 * 4 + local_row_idx * 2 + local_col_idx % 2;
+                int i = get_i(rO, local_col_idx, local_row_idx);
+                int k = get_k(rO, local_col_idx);
+
                 CUTLASS_PRAGMA_UNROLL
                 for (int j = 0; j < size<1>(rO); j++) {
-                    rOb(i, j, 0) = (InputT)(rO(i, j, 0) / rL[local_col_idx]);
+                    rOb(i, j, k) = (InputT)(rO(i, j, k) / rL[local_col_idx]);
                 }
             }
         }
@@ -741,11 +766,13 @@ __forceinline__ __device__ void store_o(
             int col_idx = get_col_idx(local_col_idx, idx_in_warpgroup);
             CUTLASS_PRAGMA_UNROLL
             for (int local_row_idx = 0; local_row_idx < 2; local_row_idx++) {
-                int i = local_col_idx / 2 * 4 + local_row_idx * 2 + local_col_idx % 2;
+                int i = get_i(rO, local_col_idx, local_row_idx);
+                int k = get_k(rO, local_col_idx);
+
                 CUTLASS_PRAGMA_UNROLL
                 for (int j = 0; j < size<1>(rO); j++) {
                     int row_idx = warpgroup_idx * T::HEAD_DIM_V/2 + 64 * j + idx_in_warpgroup / 32 * 16 + idx_in_warpgroup % 32 / 4 + local_row_idx * 8;
-                    sOutputBuf(col_idx, row_idx) = rO(i, j, 0) / rL[local_col_idx];
+                    sOutputBuf(col_idx, row_idx) = rO(i, j, k) / rL[local_col_idx];
                 }
             }
         }
@@ -851,12 +878,10 @@ __forceinline__ __device__ void wg0_subroutine(
         // Put it here seems to be faster, don't know why
         launch_kv_tiles_copy_tma<0, 4>(tma_gK(_, _, nxt_block0_index), sK0, tma_params.tma_K, barriers_K0, idx_in_warpgroup);
     }
-
     wg0_scale_rP0<T, NUM_LOCAL_COLS>(sScale1, rP0, rP0b, idx_in_warpgroup);
     save_rPb_to_sP<T>(rP0b, sP0, idx_in_warpgroup);
     cutlass::arch::fence_view_async_shared();
     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sP0Ready);
-    
     // Wait for warpgroup 1, rescale O0, issue rO0 += sP1 @ sV1L
     if constexpr (!IS_BLK0_LAST) {
         if constexpr (IS_BLK1_LAST) {
@@ -1219,7 +1244,7 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
             launch_kv_tiles_copy_tma<0, 4>(tma_gK(_, _, __ldg(block_table_ptr + start_block_idx+1)), sK1, tma_params.tma_K, barriers_K1, threadIdx.x);
         }
 
-        Tensor rO = partition_fragment_C((typename T::TiledMMA_VP){}, Shape<Int<T::HEAD_DIM_V / 2>, Int<T::BLOCK_SIZE_N>>{});	// ((2, 2, X), 4, 1)
+        Tensor rO = partition_fragment_C((typename T::TiledMMA_VP){}, Shape<Int<T::HEAD_DIM_V / 2>, Int<T::BLOCK_SIZE_N>>{});	// ((2, 2, X), 4, Y)
 
         float rL[NUM_LOCAL_COLS];
         CUTLASS_PRAGMA_UNROLL
@@ -1240,7 +1265,7 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
 
         if (warpgroup_idx == 0) {
             // Warpgroup 0
-            // ((2, 2, X), 1, 1)
+            // ((2, 2, X), 1, Y)
             Tensor rP0 = make_tensor<float>((typename T::rPLayout){});
             
             // NOTE We don't use the pipelined version of Q K^T here since it leads
@@ -1283,7 +1308,7 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
 
         } else {
             // Warpgroup 1
-            // ((2, 2, X), 1, 1)
+            // ((2, 2, X), 1, Y)
             Tensor rP1 = make_tensor<float>((typename T::rPLayout){});
             
             if (start_block_idx+1 < end_block_idx) {
@@ -1508,10 +1533,18 @@ void run_flash_splitkv_mla_kernel(Flash_fwd_mla_params &params, cudaStream_t str
 
 template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 8>(Flash_fwd_mla_params &params, cudaStream_t stream);
 template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 16>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 24>(Flash_fwd_mla_params &params, cudaStream_t stream);
 template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 32>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 40>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 48>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, 56>(Flash_fwd_mla_params &params, cudaStream_t stream);
 
 #ifndef FLASH_MLA_DISABLE_FP16
 template void run_flash_splitkv_mla_kernel<cutlass::half_t, 8>(Flash_fwd_mla_params &params, cudaStream_t stream);
 template void run_flash_splitkv_mla_kernel<cutlass::half_t, 16>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::half_t, 24>(Flash_fwd_mla_params &params, cudaStream_t stream);
 template void run_flash_splitkv_mla_kernel<cutlass::half_t, 32>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::half_t, 40>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::half_t, 48>(Flash_fwd_mla_params &params, cudaStream_t stream);
+template void run_flash_splitkv_mla_kernel<cutlass::half_t, 56>(Flash_fwd_mla_params &params, cudaStream_t stream);
 #endif
