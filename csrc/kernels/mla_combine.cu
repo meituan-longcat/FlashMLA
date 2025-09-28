@@ -10,7 +10,7 @@
 #include "config.h"  // for BLOCK_SIZE_M and HEAD_DIM_V
 
 using namespace cute;
-
+namespace swap {
 template<typename ElementT, int HEAD_DIM_V, int BLOCK_SIZE_M, int MAX_SPLITS, int NUM_THREADS>
 __global__ void __launch_bounds__(NUM_THREADS)
 flash_fwd_mla_combine_kernel(__grid_constant__ const Flash_fwd_mla_params params) {
@@ -205,3 +205,4 @@ template void run_flash_mla_combine_kernel<cutlass::bfloat16_t>(Flash_fwd_mla_pa
 #ifndef FLASH_MLA_DISABLE_FP16
 template void run_flash_mla_combine_kernel<cutlass::half_t>(Flash_fwd_mla_params &params, cudaStream_t stream);
 #endif
+}

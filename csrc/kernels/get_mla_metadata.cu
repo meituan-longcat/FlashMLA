@@ -5,6 +5,8 @@
 
 #include "utils.h"
 
+namespace swap {
+
 __global__ void __launch_bounds__(32, 1, 1)
 get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
     int *seqlens_k_ptr = params.seqlens_k_ptr;
@@ -79,4 +81,6 @@ void run_get_mla_metadata_kernel(Mla_metadata_params &params, cudaStream_t strea
     CHECK_CUDA(cudaFuncSetAttribute(get_mla_metadata_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
     get_mla_metadata_kernel<<<1, 32, smem_size, stream>>>(params);
     CHECK_CUDA_KERNEL_LAUNCH();
+}
+
 }

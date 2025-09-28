@@ -16,6 +16,7 @@
 #include "kernels/params.h"
 #include "kernels/splitkv_mla.h"
 
+namespace swap {
 #define CHECK_DEVICE(x) TORCH_CHECK(x.is_cuda(), #x " must be on CUDA")
 #define CHECK_SHAPE(x, ...) TORCH_CHECK(x.sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
@@ -264,4 +265,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "FlashMLA";
     m.def("get_mla_metadata", &get_mla_metadata);
     m.def("fwd_kvcache_mla", &mha_fwd_kvcache_mla);
+}
+
 }

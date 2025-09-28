@@ -8,6 +8,7 @@
 using namespace cute;
 using cutlass::arch::NamedBarrier;
 
+namespace swap {
 // Here we use MAX_INIT_VAL_SM to initialize sM, and MAX_INIT_VAL for masking
 // The reason is that, we need to calculate new_max = max(sM(row_idx), cur_max*scale_softmax_log2)
 // so we must guarantee that MAX_INIT_VAL*scale_softmax_log2 < MAX_INIT_VAL_SM
@@ -1548,3 +1549,5 @@ template void run_flash_splitkv_mla_kernel<cutlass::half_t, 40>(Flash_fwd_mla_pa
 template void run_flash_splitkv_mla_kernel<cutlass::half_t, 48>(Flash_fwd_mla_params &params, cudaStream_t stream);
 template void run_flash_splitkv_mla_kernel<cutlass::half_t, 56>(Flash_fwd_mla_params &params, cudaStream_t stream);
 #endif
+
+}

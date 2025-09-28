@@ -2,6 +2,7 @@
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+namespace swap {
 struct Flash_fwd_mla_params {
     using index_t = int64_t;
 
@@ -56,3 +57,5 @@ struct Mla_metadata_params {
     int fixed_overhead_num_blocks;
     int num_sm_parts;
 };
+
+}

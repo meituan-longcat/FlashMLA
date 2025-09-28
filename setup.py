@@ -41,7 +41,7 @@ else:
 ext_modules = []
 ext_modules.append(
     CUDAExtension(
-        name="flash_mla_cuda",
+        name="flash_mla_cuda_swap",
         sources=[
             "csrc/flash_api.cpp",
             "csrc/kernels/get_mla_metadata.cu",

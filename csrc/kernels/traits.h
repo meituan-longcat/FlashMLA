@@ -10,6 +10,7 @@
 using TMABarrier = cutlass::arch::ClusterTransactionBarrier;
 using namespace cute;
 
+namespace swap {
 struct TMABarrierPair {
     TMABarrier ckv;
     TMABarrier rope;
@@ -195,3 +196,4 @@ enum NamedBarriers : int {
     sSum0Ready = 9,
     sSum1Ready = 10,
 };
+}
