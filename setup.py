@@ -64,6 +64,7 @@ ext_modules.append(
                     "--expt-relaxed-constexpr",
                     "--expt-extended-lambda",
                     "--use_fast_math",
+                    "-lineinfo",
                     "--ptxas-options=-v,--register-usage-level=10"
                 ]
                 + cc_flag
@@ -87,9 +88,9 @@ except Exception as _:
 
 
 setup(
-    name="flash_mla",
+    name="flash_mla_swap",
     version="1.0.0" + rev,
-    packages=find_packages(include=['flash_mla']),
+    packages=find_packages(include=['flash_mla_swap']),
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension},
 )

@@ -5,7 +5,7 @@ import random
 import torch
 import triton
 
-from flash_mla import flash_mla_with_kvcache, get_mla_metadata
+from flash_mla_swap import flash_mla_with_kvcache, get_mla_metadata
 
 
 def scaled_dot_product_attention(query, key, value, h_q, h_kv, is_causal=False):
@@ -69,7 +69,7 @@ def test_flash_mla(b, s_q, mean_sk, h_q, h_kv, d, dv, causal, varlen):
         cache_seqlens, s_q * h_q // h_kv, h_kv
     )
 
-    def flash_mla():
+    def flash_mla_swap():
         return flash_mla_with_kvcache(
             q,
             blocked_k,
@@ -99,12 +99,12 @@ def test_flash_mla(b, s_q, mean_sk, h_q, h_kv, d, dv, causal, varlen):
             lse[i] = LSE
         return out, lse
 
-    out_flash, lse_flash = flash_mla()
+    out_flash, lse_flash = flash_mla_swap()
     out_torch, lse_torch = ref_mla()
-    cal_diff(out_flash, out_torch, "out")
     cal_diff(lse_flash, lse_torch, "lse")
+    cal_diff(out_flash, out_torch, "out")
 
-    t = triton.testing.do_bench(flash_mla)
+    t = triton.testing.do_bench(flash_mla_swap)
     FLOPS = s_q * total_seqlens * h_q * (d + dv) * 2
     bytes = (total_seqlens * h_kv * d + b * s_q * h_q * d + b * s_q * h_q * dv) * (
         torch.finfo(q.dtype).bits // 8
@@ -126,12 +126,13 @@ def main(torch_dtype):
     d, dv = 576, 512
     causal = True
 
-    for b in [128]:
-        for s in [4096, 8192, 16384]:
-            for h_q in [16, 32, 64, 128]:  # TP = 8, 4, 2, 1
-                for s_q in [1, 2]:  # MTP = 1, 2
-                    for varlen in [False, True]:
-                        test_flash_mla(b, s_q, s, h_q, h_kv, d, dv, causal, varlen)
+    for b in [1, 2, 3, 5, 32, 64, 128, 144]:
+        for s in [16, 128, 1024, 2048, 2087, 4073]:
+            for h_q in [8, 16, 32]:
+                for s_q in [1, 2, 3, 4, 5]:
+                    if h_q * s_q < 64:
+                        for varlen in [False, True]:
+                            test_flash_mla(b, s_q, s, h_q, h_kv, d, dv, causal, varlen)
 
 
 if __name__ == "__main__":
