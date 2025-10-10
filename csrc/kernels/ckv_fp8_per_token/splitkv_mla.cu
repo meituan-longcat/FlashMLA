@@ -253,11 +253,11 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
         // In PHASE-1, warpgroup 1 calculates Q K^T for all the 9 tiles
         tiled_mma_ckv.accumulate_ = GMMA::ScaleOut::Zero;
         tiled_mma_rope.accumulate_ = GMMA::ScaleOut::One;
+        QKT_GEMM_ONE_TILE(0);
+        QKT_GEMM_ONE_TILE(1);
         QKT_GEMM_ONE_TILE(2);
         QKT_GEMM_ONE_TILE(3);
         QKT_GEMM_ONE_TILE(4);
-        QKT_GEMM_ONE_TILE(0);
-        QKT_GEMM_ONE_TILE(1);
         if (idx_in_warpgroup == 0) {
             barriers[5].arrive_and_expect_tx(T::PAGE_BLOCK_SIZE*4);
         }
@@ -560,7 +560,7 @@ __forceinline__ __device__ void wg1_bunch_0(
             sScale1(row_idx) = scale_for_old;
         }
         rScale1[local_row_idx] = scale_for_old;
-        float cur_scale_for_o1 = scale_for_old * sScale0(row_idx);
+        float cur_scale_for_o1 = sScale0(row_idx);
         CUTLASS_PRAGMA_UNROLL
         for (int i = local_row_idx ? 2 : 0; i < size(rO1); i += 4) {
             rO1(i) *= cur_scale_for_o1;
@@ -568,7 +568,7 @@ __forceinline__ __device__ void wg1_bunch_0(
         }
 
         // Update rL
-        rL[local_row_idx] = rL[local_row_idx]*cur_scale_for_o1 + cur_sum;
+        rL[local_row_idx] = rL[local_row_idx]*cur_scale_for_o1*scale_for_old + cur_sum;
     }
     swap_rP<T>(rP1b);
 }
@@ -799,11 +799,6 @@ __forceinline__ __device__ void store_o(
         cutlass::arch::fence_view_async_shared();
         
         __syncthreads();
-        if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 2 && threadIdx.x == 0) {
-            // print("rO:\n"); print_tensor(flatten(rO)(_, _, _3{}, _0{}, _0{})); print("\n");
-            // printf("rL = {%f, %f}\n", rL[0], rL[1]);
-            // print("sOutputBuf:\n"); print_tensor(sOutputBuf(_0{}, _)); print("\n");
-        }
         
         int row = threadIdx.x;
         if (row < num_valid_seq_q) {
@@ -947,39 +942,29 @@ __forceinline__ __device__ void wg0_subroutine(
     int nxt_block1_index = GET_BLOCK_INDEX(block_idx+3);
 
     Tensor sV0L = get_half_V<T, 0>(sVt0);
-    Tensor sV1L = get_half_V<T, 0>(sVt1);
+    Tensor sV0R = get_half_V<T, 1>(sVt0);
     Tensor sK0L = get_half_K<T, 0>(sK0.ckv);
-    Tensor sK1L = get_half_K<T, 0>(sK1.ckv);
+    Tensor sK0R = get_half_K<T, 1>(sK0.ckv);
+    Tensor sV1L = get_half_V<T, 0>(sVt1);
 
     Tensor rPb = make_tensor<T::CkvT>(Shape<Shape<_2, _2, _2>, _1, Int<T::PAGE_BLOCK_SIZE / 16>>{});
     // Calc P0 = softmax(P0)
     wg0_bunch_0<T, IS_BLK0_LAST||IS_BLK1_LAST>(rPb, rP0, rO0, sScale0, sM, q_scale, k_scale, rL, rRightBorderForQSeq, params.scale_softmax_log2, start_token_idx, idx_in_warpgroup);
     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sScale0Ready);
+    save_rPb_to_sP<T>(rPb, sP0, idx_in_warpgroup);
+    cutlass::arch::fence_view_async_shared();
+    NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sP0Ready);
 
     // Issue rO0 += rPb @ sV0L
-    cutlass::arch::fence_view_async_shared();
     warpgroup_cooperative_pv_gemm_localP<T>(rPb, sV0L, rO0, idx_in_warpgroup);
-    if constexpr (!IS_BLK0_LAST) {
-        if constexpr (IS_BLK1_LAST) {
-            fill_oob_V<T>(sK1L, seqlen_k-start_token_idx-T::PAGE_BLOCK_SIZE, idx_in_warpgroup);
-            cutlass::arch::fence_view_async_shared();
-            NamedBarrier::arrive_and_wait(128, NamedBarriers::sV1LoobReady);
-        }
-        fp8_transpose_v<T>(sK1L, sV1L);
-    }
 
     // Wait for rO0, launch TMA for the next V0L
     cute::warpgroup_wait<0>();
     
-    // Wait for warpgroup 1, rescale P0, notify warpgroup 1
-    NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sScale1Ready);
     if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
         // Put it here seems to be faster, don't know why
         launch_kv_tiles_copy_tma<0, 2>(tma_gK(_, _, nxt_block0_index), sK0, tma_params.tma_K, barriers_K0, idx_in_warpgroup);
     }
-    save_rPb_to_sP<T>(rPb, sP0, idx_in_warpgroup);
-    cutlass::arch::fence_view_async_shared();
-    NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sP0Ready);
     
     // Wait for warpgroup 1, rescale O0, issue rO0 += rPb @ sV1L
     if constexpr (!IS_BLK0_LAST) {
@@ -1007,30 +992,29 @@ __forceinline__ __device__ void wg0_subroutine(
         int valid_window_size = seqlen_k-start_token_idx-2*T::PAGE_BLOCK_SIZE;
         if (valid_window_size < T::PAGE_BLOCK_SIZE) {
             fill_oob_V<T>(sK0L, valid_window_size, idx_in_warpgroup);
-            cutlass::arch::fence_view_async_shared();
             NamedBarrier::arrive_and_wait(128, NamedBarriers::sV0LoobReady);
         }
         fp8_transpose_v<T>(sK0L, sV0L);
+        if (valid_window_size < T::PAGE_BLOCK_SIZE) {
+            fill_oob_V<T>(sK0R, valid_window_size, idx_in_warpgroup);
+            NamedBarrier::arrive_and_wait(128, NamedBarriers::sV0RoobReady);
+        }
+        fp8_transpose_v<T>(sK0R, sV0R);
     }
     
     // Wait for P0 = Q @ K0^T
     cute::warpgroup_wait<0>();
 }
 
-template<bool DIV, typename TensorO, typename TensorS>
+template<typename TensorO, typename TensorS>
 __forceinline__ __device__ void rescale_rO1(TensorO &rO, TensorS &rScale) {
     CUTLASS_PRAGMA_UNROLL
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
         float scale = rScale[local_row_idx];
         CUTLASS_PRAGMA_UNROLL
         for (int i = local_row_idx ? 2 : 0; i < size(rO); i += 4) {
-            if constexpr (DIV) {
-                rO(i) /= scale;
-                rO(i+1) /= scale;
-            } else {
-                rO(i) *= scale;
-                rO(i+1) *= scale;
-            }
+            rO(i) *= scale;
+            rO(i+1) *= scale;
         }
     }
 }
@@ -1089,54 +1073,39 @@ __forceinline__ __device__ void wg1_subroutine(
 
     Tensor rP1b = make_tensor<T::CkvT>(Shape<Shape<_2, _2, _2>, _1, Int<T::PAGE_BLOCK_SIZE / 16>>{});
     
-    Tensor sV0R = get_half_V<T, 1>(sVt0);
+    Tensor sV1L = get_half_V<T, 0>(sVt1);
     Tensor sV1R = get_half_V<T, 1>(sVt1);
-    Tensor sK0R = get_half_K<T, 1>(sK0.ckv);
+    Tensor sK1L = get_half_K<T, 0>(sK1.ckv);
     Tensor sK1R = get_half_K<T, 1>(sK1.ckv);
+    Tensor sV0R = get_half_V<T, 1>(sVt0);
     float rScale1[2];
 
     // Wait for rP1 and warpgroup 0, run bunch 1, notify warpgroup 0
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sScale0Ready);
     wg1_bunch_0<T, IS_BLK0_LAST, IS_BLK1_LAST, IS_BLK2_LAST>(rP1b, sScale1, rScale1, rO1, sM, q_scale, k_scale, rL, rRightBorderForQSeq, sScale0, rP1, params.scale_softmax_log2, start_token_idx+T::PAGE_BLOCK_SIZE, idx_in_warpgroup);
-    NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sScale1Ready);
-
-    // Save rPb to sP, and issue rO1 += rP1b @ sV1R
-    // We do this after notifying warpgroup 1, since both "saving rPb to sP" and "issuing" WGMMA are high-latency operations
     if constexpr (!IS_BLK0_LAST) {
         save_rPb_to_sP<T>(rP1b, sP1, idx_in_warpgroup);
     }
-    if constexpr (!IS_BLK0_LAST) {
-        cutlass::arch::fence_view_async_shared();
-        warpgroup_cooperative_pv_gemm_localP<T>(rP1b, sV1R, rO1, idx_in_warpgroup);
-    }
-    
+
     // Wait for sP0, issue rO1 += sP0 @ sV0R, notify warpgroup 0
-    if constexpr (IS_BLK0_LAST) {
-        fill_oob_V<T>(sK0R, seqlen_k-start_token_idx, idx_in_warpgroup);
-        cutlass::arch::fence_view_async_shared();
-        NamedBarrier::arrive_and_wait(128, NamedBarriers::sV0RoobReady);
-    }
-    fp8_transpose_v<T>(sK0R, sV0R);
-    if constexpr (!IS_BLK0_LAST) {
-        cute::warpgroup_wait<0>();
-        rescale_rO1<true>(rO1, rScale1);
-    }
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sP0Ready);
     cutlass::arch::fence_view_async_shared();
     warpgroup_cooperative_pv_gemm_remoteP<T>(sP0, sV0R, rO1, idx_in_warpgroup);
     if constexpr (!IS_BLK0_LAST) {
         NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::rO1sP0sV0RIssued);
+        // Wait for rO1 += sP0 @ sV0R, launch TMA for the next V0R
+        cute::warpgroup_wait<0>();
+        if constexpr (!IS_BLK1_LAST) {
+            launch_kv_tiles_copy_tma<2, 6>(tma_gK(_, _, nxt_block0_index), sK0, tma_params.tma_K, barriers_K0, idx_in_warpgroup);
+        }
+        rescale_rO1(rO1, rScale1);
+        warpgroup_cooperative_pv_gemm_localP<T>(rP1b, sV1R, rO1, idx_in_warpgroup);
     }
     
     // Wait for rO1 += rP1b @ sV1R, launch TMA for the next V1R
     if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST && !IS_BLK2_LAST) {
-        launch_kv_tiles_copy_tma<2, 6>(tma_gK(_, _, nxt_block1_index), sK1, tma_params.tma_K, barriers_K1, idx_in_warpgroup);
-    }
-    
-    // Wait for rO1 += sP0 @ sV0R, launch TMA for the next V0R
-    if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
         cute::warpgroup_wait<0>();
-        launch_kv_tiles_copy_tma<2, 6>(tma_gK(_, _, nxt_block0_index), sK0, tma_params.tma_K, barriers_K0, idx_in_warpgroup);
+        launch_kv_tiles_copy_tma<2, 6>(tma_gK(_, _, nxt_block1_index), sK1, tma_params.tma_K, barriers_K1, idx_in_warpgroup);
     }
 
     if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST && !IS_BLK2_LAST) {
@@ -1145,8 +1114,12 @@ __forceinline__ __device__ void wg1_subroutine(
         load_k_scale<T>(k_scale, sK1.ckv_scale, idx_in_warpgroup);
         int valid_window_size = seqlen_k-start_token_idx-3*T::PAGE_BLOCK_SIZE;
         if (valid_window_size < T::PAGE_BLOCK_SIZE) {
+            fill_oob_V<T>(sK1L, valid_window_size, idx_in_warpgroup);
+            NamedBarrier::arrive_and_wait(128, NamedBarriers::sV1LoobReady);
+        }
+        fp8_transpose_v<T>(sK1L, sV1L);
+        if (valid_window_size < T::PAGE_BLOCK_SIZE) {
             fill_oob_V<T>(sK1R, valid_window_size, idx_in_warpgroup);
-            cutlass::arch::fence_view_async_shared();
             NamedBarrier::arrive_and_wait(128, NamedBarriers::sV1RoobReady);
         }
         fp8_transpose_v<T>(sK1R, sV1R);
@@ -1157,9 +1130,6 @@ __forceinline__ __device__ void wg1_subroutine(
     // registers during the WGMMA pipeline, which results in `WARPGROUP.ARRIVE` and `WARPGROUP.DEPBAR.LE` being inserted in SASS and WGMMA instructions being serialized.
     // This is also the reason why we put QK^T here, instead of the first operation in the loop
     cute::warpgroup_wait<0>();
-    if constexpr (!IS_BLK0_LAST) {
-        rescale_rO1<false>(rO1, rScale1);
-    }
 }
 
 // A helper function for determining the length of the causal mask for one q token
@@ -1345,7 +1315,9 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
 
         if (warpgroup_idx == 0) {
             Tensor sV0L = get_half_V<T, 0>(sVt0);
+            Tensor sV0R = get_half_V<T, 1>(sVt0);
             Tensor sK0L = get_half_K<T, 0>(sK0.ckv);
+            Tensor sK0R = get_half_K<T, 1>(sK0.ckv);
             // Warpgroup 0
             Tensor rP0 = make_tensor<float>((typename T::rP0Layout){});
             
@@ -1373,11 +1345,16 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
             int valid_window_size = seqlen_k-start_block_idx*T::PAGE_BLOCK_SIZE;
             if (valid_window_size < T::PAGE_BLOCK_SIZE) {
                 fill_oob_V<T>(sK0L, valid_window_size, idx_in_warpgroup);
-                cutlass::arch::fence_view_async_shared();
+                NamedBarrier::arrive_and_wait(128, NamedBarriers::sV0LoobReady);
             }
+            fp8_transpose_v<T>(sK0L, sV0L);
+            if (valid_window_size < T::PAGE_BLOCK_SIZE) {
+                fill_oob_V<T>(sK0R, valid_window_size, idx_in_warpgroup);
+                NamedBarrier::arrive_and_wait(128, NamedBarriers::sV0RoobReady);
+            }
+            fp8_transpose_v<T>(sK0R, sV0R);
             // We add a barrier here, making sure that previous writes to sM are visible to warpgroup 0
             NamedBarrier::arrive_and_wait(128, NamedBarriers::sMInitialized);
-            fp8_transpose_v<T>(sK0L, sV0L);
             cute::warpgroup_wait<0>();
 
             #define LAUNCH_WG0_SUBROUTINE(IS_BLK0_LAST, IS_BLK1_LAST) \
@@ -1402,7 +1379,9 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
             }
 
         } else {
+            Tensor sV1L = get_half_V<T, 0>(sVt1);
             Tensor sV1R = get_half_V<T, 1>(sVt1);
+            Tensor sK1L = get_half_K<T, 0>(sK1.ckv);
             Tensor sK1R = get_half_K<T, 1>(sK1.ckv);
             // Warpgroup 1
             Tensor rP1 = make_tensor<float>((typename T::rP0Layout){});
@@ -1413,8 +1392,12 @@ flash_fwd_splitkv_mla_kernel(__grid_constant__ const Flash_fwd_mla_params params
                 load_k_scale<T>(k_scale, sK1.ckv_scale, idx_in_warpgroup);
                 int valid_window_size = seqlen_k-(start_block_idx+1)*T::PAGE_BLOCK_SIZE;
                 if (valid_window_size < T::PAGE_BLOCK_SIZE) {
+                    fill_oob_V<T>(sK1L, valid_window_size, idx_in_warpgroup);
+                    NamedBarrier::arrive_and_wait(128, NamedBarriers::sV1LoobReady);
+                }
+                fp8_transpose_v<T>(sK1L, sV1L);
+                if (valid_window_size < T::PAGE_BLOCK_SIZE) {
                     fill_oob_V<T>(sK1R, valid_window_size, idx_in_warpgroup);
-                    cutlass::arch::fence_view_async_shared();
                     NamedBarrier::arrive_and_wait(128, NamedBarriers::sV1RoobReady);
                 }
                 fp8_transpose_v<T>(sK1R, sV1R);

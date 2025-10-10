@@ -161,7 +161,7 @@ if __name__ == "__main__":
         "--dtype",
         type=str,
         choices=["bf16", "fp16"],
-        default="fp16",
+        default="bf16",
         help="Data type to use for testing (bf16 or fp16)",
     )
 
