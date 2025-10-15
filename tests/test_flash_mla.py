@@ -128,7 +128,7 @@ def main(torch_dtype):
 
     for b in [1, 2, 3, 5, 32, 64, 128, 144]:
         for s in [16, 128, 1024, 2048, 2087, 4073]:
-            for h_q in [8, 16, 32]:
+            for h_q in [4, 8, 16, 32]:
                 for s_q in [1, 2, 3, 4, 5]:
                     if h_q * s_q < 64:
                         for varlen in [False, True]:
