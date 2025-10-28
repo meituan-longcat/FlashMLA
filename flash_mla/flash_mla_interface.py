@@ -119,15 +119,55 @@ def flash_mla_ckv_fp8_per_token(
     )
     return out, softmax_lse
 
-def quant_and_save_cache(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    loc: torch.Tensor,
-    key_lora_cache: torch.Tensor,
-    key_lora_scale_cache: torch.Tensor,
-    key_rope_cache: torch.Tensor,
+def quantize_ckv_per_token_head(
+    tensor: torch.Tensor,
     head_dim_v: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return flash_mla_cuda.quant_and_save_cache(
-        query, key, loc, key_lora_cache, key_lora_scale_cache, key_rope_cache, head_dim_v
+    return flash_mla_cuda.quantize_ckv_per_token_head(tensor, head_dim_v)
+
+def quantize_and_cache_k(
+    key: torch.Tensor,
+    k_lora_cache: torch.Tensor,
+    k_lora_scale_cache: torch.Tensor,
+    k_rope_cache: torch.Tensor,
+    indices: torch.Tensor,
+    head_dim_v: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Quantize key tensor and write to cache at specified indices.
+    
+    Arguments:
+        key: (batch_size, seq_len, 1, head_dim), input key tensor
+        k_lora_cache: (cache_size, 1, head_dim_v), cache for quantized key lora part
+        k_lora_scale_cache: (cache_size, 1, 1), cache for quantization scales
+        k_rope_cache: (cache_size, 1, head_dim_rope), cache for key rope part
+        indices: (batch_size * seq_len), indices where to write in cache
+        head_dim_v: dimension of the quantized part
+        
+    Returns:
+        k_lora_cache: updated cache for quantized key lora part
+        k_lora_scale_cache: updated cache for quantization scales  
+        k_rope_cache: updated cache for key rope part
+    """
+    return flash_mla_cuda.quantize_and_cache_k(
+        key, k_lora_cache, k_lora_scale_cache, k_rope_cache, indices, head_dim_v
     )
+
+def dequantize_ckv_fused(
+    k_lora_fp8: torch.Tensor,
+    k_rope: torch.Tensor,
+    k_scale: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    反量化融合kernel：将FP8的k_lora和BF16/FP16的k_rope反量化为相同dtype
+    
+    Arguments:
+        k_lora_fp8: (batch_size, 1, dim_lora), dtype=torch.float8_e4m3fn.
+        k_rope: (batch_size, 1, dim_rope), dtype=torch.bfloat16 or torch.float16.
+        k_scale: (batch_size, 1, 1), dtype=torch.float32.
+    
+    Returns:
+        k_lora_deq: (batch_size, 1, dim_lora), dtype=torch.bfloat16 or torch.float16.
+        k_rope_deq: (batch_size, 1, dim_rope), dtype=torch.bfloat16 or torch.float16.
+    """
+    return flash_mla_cuda.dequantize_ckv_fused(k_lora_fp8, k_rope, k_scale)

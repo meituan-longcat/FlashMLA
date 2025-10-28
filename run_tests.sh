@@ -15,3 +15,9 @@ python3 tests/test_cache_kernels.py --dtype bf16
 
 echo "==== running test cache_kernels float16 ===="
 python3 tests/test_cache_kernels.py --dtype fp16
+
+echo "==== running test dequantize_fused bfloat16 ===="
+python3 tests/test_dequantize_fused.py --dtype bf16
+
+echo "==== running test dequantize_fused float16 ===="
+python3 tests/test_dequantize_fused.py --dtype fp16

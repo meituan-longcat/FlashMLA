@@ -4,5 +4,7 @@ from flash_mla.flash_mla_interface import (
     get_mla_metadata,
     flash_mla_with_kvcache,
     flash_mla_ckv_fp8_per_token,
-    quant_and_save_cache,
+    quantize_ckv_per_token_head,
+    dequantize_ckv_fused,
+    quantize_and_cache_k,
 )

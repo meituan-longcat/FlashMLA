@@ -6,7 +6,7 @@ import torch
 import triton
 import pdb
 
-from flash_mla import quant_and_save_cache
+from flash_mla import quantize_ckv_per_token_head, quantize_and_cache_k
 
 def generate_random_tensor_with_varying_ranges(
     num_vectors: int = 33,
@@ -106,14 +106,28 @@ def test_quant_and_cache(b, s_q, h_q, h_kv, d, dv):
     k_rope_ref = k_rope_cache[loc]
 
     def quant_and_cache():
-        return quant_and_save_cache(
-            query, key, loc, k_lora_cache_copy, k_lora_scale_cache_copy, k_rope_cache_copy, dv
+        # 对 q 使用统一的量化算子
+        q_nope, q_nope_scale, q_rope = quantize_ckv_per_token_head(query, dv)
+        
+        # 对 k 使用新的量化+缓存算子
+        quantize_and_cache_k(
+            key, 
+            k_lora_cache_copy, 
+            k_lora_scale_cache_copy, 
+            k_rope_cache_copy, 
+            loc, 
+            dv
         )
+        
+        return q_nope, q_nope_scale, q_rope
+    
+    # 测试函数
     q_nope_flash, q_nope_scale_flash, q_rope_flash = quant_and_cache()
     k_lora_flash = k_lora_cache_copy[loc]
     k_lora_scale_flash = k_lora_scale_cache_copy[loc]
     k_rope_flash = k_rope_cache_copy[loc]
 
+    # 验证结果
     cal_diff(q_nope_flash.view(torch.float8_e4m3fn), q_nope_ref.view(torch.float8_e4m3fn), "q_nope")
     cal_diff(q_nope_scale_flash, q_nope_scale_ref, "q_nope_scale")
     cal_diff(q_rope_flash, q_rope_ref, "q_rope")
@@ -121,6 +135,7 @@ def test_quant_and_cache(b, s_q, h_q, h_kv, d, dv):
     cal_diff(k_lora_scale_flash, k_lora_scale_ref, "k_lora_scale")
     cal_diff(k_rope_flash, k_rope_ref, "k_rope")
 
+    # 性能测试
     t = triton.testing.do_bench(quant_and_cache)
     bytes = (
         b * s_q * h_q * d * 2 +         # query

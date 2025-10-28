@@ -397,83 +397,210 @@ mha_fwd_mla_ckv_fp8_per_token(
 }
 
 std::vector<at::Tensor>
-quant_and_save_cache(
-    torch::Tensor& query,                   // [B, S, H, D]
-    torch::Tensor& key,                     // [B, S, 1, D]
-    torch::Tensor& loc,                     // [B*S]
-    torch::Tensor& key_lora_cache,          // [N, 1, Dv]
-    torch::Tensor& key_lora_scale_cache,    // [N, 1, 1]
-    torch::Tensor& key_rope_cache,          // [N, 1, D-Dv]
+quantize_ckv_per_token_head(
+    torch::Tensor& tensor,                   // [..., D]
     const int head_dim_v)
 {
-    auto base_dtype = query.dtype();
-    const int batch_size = query.sizes()[0];
-    const int query_seqlen = query.sizes()[1];
-    const int query_head_num = query.sizes()[2];
-    const int head_dim = query.sizes()[3];
-    auto opts = query.options();
-    auto opts_fp8 = key_lora_cache.options();
-    at::Tensor q_nope = torch::empty({batch_size, query_seqlen, query_head_num, head_dim_v}, opts_fp8);
-    at::Tensor q_nope_scale = torch::empty({batch_size, query_seqlen, query_head_num, 1}, opts.dtype(at::kFloat));
-    at::Tensor q_rope = torch::empty({batch_size, query_seqlen, query_head_num, head_dim-head_dim_v}, opts);
+    auto base_dtype = tensor.dtype();
+    const int64_t ndim = tensor.dim();
+    TORCH_CHECK(ndim >= 2);
+    const int64_t head_dim = tensor.sizes()[ndim - 1];
+    auto opts = tensor.options();
+    auto opts_fp8 = torch::TensorOptions().dtype(torch::kUInt8).device(tensor.device());
 
-    CHECK_CONTIGUOUS(query);
-    CHECK_CONTIGUOUS(key);
+    CHECK_CONTIGUOUS(tensor);
 
-    const int q_dim_num = batch_size * query_seqlen * query_head_num;
-    const int k_dim_num = batch_size * query_seqlen;
-    const int k_lora_cache_block_stride = key_lora_cache.stride(0);
-    const int k_lora_scale_cache_block_stride = key_lora_scale_cache.stride(0);
-    const int k_rope_cache_block_stride = key_rope_cache.stride(0);
+    // 展平到 [N, D]
+    const int64_t N = tensor.numel() / head_dim;
+    at::Tensor flat = tensor.view({N, head_dim});
+
+    // 构造输出形状
+    std::vector<int64_t> base_shape(tensor.sizes().begin(), tensor.sizes().end() - 1);
+    std::vector<int64_t> nope_sizes = base_shape; nope_sizes.push_back(head_dim_v);
+    std::vector<int64_t> scale_sizes = base_shape; scale_sizes.push_back(1);
+    std::vector<int64_t> rope_sizes = base_shape; rope_sizes.push_back(head_dim - head_dim_v);
+    at::Tensor nope = torch::empty(nope_sizes, opts_fp8);
+    at::Tensor scale = torch::empty(scale_sizes, opts.dtype(at::kFloat));
+    at::Tensor rope = torch::empty(rope_sizes, opts);
+
+    at::Tensor nope_flat = nope.view({N, head_dim_v});
+    at::Tensor scale_flat = scale.view({N});
+    at::Tensor rope_flat = rope.view({N, head_dim - head_dim_v});
 
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     if (base_dtype == torch::kBFloat16) {
-        invoke_quant_and_save_cache(
-            (const __nv_bfloat16*)query.data_ptr(),
-            (const __nv_bfloat16*)key.data_ptr(),
-            (const int*)loc.data_ptr(),
-            (__nv_fp8_e4m3*)q_nope.data_ptr(),
-            (float*)q_nope_scale.data_ptr(),
-            (__nv_bfloat16*)q_rope.data_ptr(),
-            (__nv_fp8_e4m3*)key_lora_cache.data_ptr(),
-            (float*)key_lora_scale_cache.data_ptr(),
-            (__nv_bfloat16*)key_rope_cache.data_ptr(),
-            q_dim_num,
-            k_dim_num,
-            k_lora_cache_block_stride,
-            k_lora_scale_cache_block_stride,
-            k_rope_cache_block_stride,
-            head_dim,
+        invoke_quantize_single(
+            (const __nv_bfloat16*)flat.data_ptr(),
+            (__nv_fp8_e4m3*)nope_flat.data_ptr(),
+            (float*)scale_flat.data_ptr(),
+            (__nv_bfloat16*)rope_flat.data_ptr(),
+            (int)N,
+            (int)head_dim,
             head_dim_v,
             stream);
     } else if (base_dtype == torch::kHalf) {
-        invoke_quant_and_save_cache(
-            (const half*)query.data_ptr(),
-            (const half*)key.data_ptr(),
-            (const int*)loc.data_ptr(),
-            (__nv_fp8_e4m3*)q_nope.data_ptr(),
-            (float*)q_nope_scale.data_ptr(),
-            (half*)q_rope.data_ptr(),
-            (__nv_fp8_e4m3*)key_lora_cache.data_ptr(),
-            (float*)key_lora_scale_cache.data_ptr(),
-            (half*)key_rope_cache.data_ptr(),
-            q_dim_num,
-            k_dim_num,
+        invoke_quantize_single(
+            (const half*)flat.data_ptr(),
+            (__nv_fp8_e4m3*)nope_flat.data_ptr(),
+            (float*)scale_flat.data_ptr(),
+            (half*)rope_flat.data_ptr(),
+            (int)N,
+            (int)head_dim,
+            head_dim_v,
+            stream);
+    } else {
+        TORCH_CHECK(false, "Unsupported tensor dtype");
+    }
+
+    return {nope, scale, rope};
+}
+
+std::vector<at::Tensor>
+quantize_and_cache_k(
+    torch::Tensor& key,                    // [B, S, 1, D]
+    torch::Tensor& k_lora_cache,          // [cache_size, 1, dv]
+    torch::Tensor& k_lora_scale_cache,    // [cache_size, 1, 1]
+    torch::Tensor& k_rope_cache,          // [cache_size, 1, d-dv]
+    torch::Tensor& indices,               // [B*S] 索引数组
+    const int head_dim_v)
+{
+    auto base_dtype = key.dtype();
+    const int64_t ndim = key.dim();
+    TORCH_CHECK(ndim >= 2);
+    const int64_t head_dim = key.sizes()[ndim - 1];
+    
+    CHECK_CONTIGUOUS(key);
+    CHECK_CONTIGUOUS(k_lora_cache);
+    CHECK_CONTIGUOUS(k_lora_scale_cache);
+    CHECK_CONTIGUOUS(k_rope_cache);
+    CHECK_CONTIGUOUS(indices);
+    TORCH_CHECK(indices.dtype() == torch::kInt32, "indices must have dtype int32");
+
+    // 展平 key 到 [N, D]
+    const int64_t N = key.numel() / head_dim;
+    at::Tensor flat_key = key.view({N, head_dim});
+    
+    TORCH_CHECK(indices.numel() == N, "indices size must match key batch size");
+
+    // 计算步长
+    const int k_lora_cache_block_stride = k_lora_cache.stride(0);
+    const int k_lora_scale_cache_block_stride = k_lora_scale_cache.stride(0);
+    const int k_rope_cache_block_stride = k_rope_cache.stride(0);
+
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    if (base_dtype == torch::kBFloat16) {
+        invoke_quantize_and_cache_k(
+            (const __nv_bfloat16*)flat_key.data_ptr(),
+            (const int*)indices.data_ptr(),
+            (__nv_fp8_e4m3*)k_lora_cache.data_ptr(),
+            (float*)k_lora_scale_cache.data_ptr(),
+            (__nv_bfloat16*)k_rope_cache.data_ptr(),
+            (int)N,
             k_lora_cache_block_stride,
             k_lora_scale_cache_block_stride,
             k_rope_cache_block_stride,
-            head_dim,
+            (int)head_dim,
             head_dim_v,
             stream);
+    } else if (base_dtype == torch::kHalf) {
+        invoke_quantize_and_cache_k(
+            (const half*)flat_key.data_ptr(),
+            (const int*)indices.data_ptr(),
+            (__nv_fp8_e4m3*)k_lora_cache.data_ptr(),
+            (float*)k_lora_scale_cache.data_ptr(),
+            (half*)k_rope_cache.data_ptr(),
+            (int)N,
+            k_lora_cache_block_stride,
+            k_lora_scale_cache_block_stride,
+            k_rope_cache_block_stride,
+            (int)head_dim,
+            head_dim_v,
+            stream);
+    } else {
+        TORCH_CHECK(false, "Unsupported tensor dtype");
     }
 
-    return {q_nope, q_nope_scale, q_rope};
+    return {k_lora_cache, k_lora_scale_cache, k_rope_cache};
 }
+
+std::vector<at::Tensor>
+dequantize_ckv_fused(
+    torch::Tensor& k_lora_fp8,     // [batch_size, 1, dim_lora], dtype=torch.float8_e4m3fn
+    torch::Tensor& k_rope,          // [batch_size, 1, dim_rope], dtype=torch.bfloat16/half
+    torch::Tensor& k_scale)         // [batch_size, 1, 1], dtype=torch.float32
+{
+    auto base_dtype = k_rope.dtype();
+    TORCH_CHECK(base_dtype == torch::kBFloat16 || base_dtype == torch::kHalf);
+    TORCH_CHECK(k_lora_fp8.dtype() == torch::kFloat8_e4m3fn, "k_lora_fp8 must be float8_e4m3fn");
+    TORCH_CHECK(k_scale.dtype() == torch::kFloat32, "k_scale must be float32");
+    
+    CHECK_DEVICE(k_lora_fp8);
+    CHECK_DEVICE(k_rope);
+    CHECK_DEVICE(k_scale);
+    CHECK_CONTIGUOUS(k_lora_fp8);
+    CHECK_CONTIGUOUS(k_rope);
+    CHECK_CONTIGUOUS(k_scale);
+    
+    const int batch_size = k_lora_fp8.size(0);
+    const int dim_lora = k_lora_fp8.size(2);
+    const int dim_rope = k_rope.size(2);
+    
+    TORCH_CHECK(k_lora_fp8.size(1) == 1, "k_lora_fp8 must have shape [batch_size, 1, dim_lora]");
+    TORCH_CHECK(k_rope.size(1) == 1, "k_rope must have shape [batch_size, 1, dim_rope]");
+    TORCH_CHECK(k_scale.size(1) == 1 && k_scale.size(2) == 1, "k_scale must have shape [batch_size, 1, 1]");
+    TORCH_CHECK(k_rope.size(0) == batch_size, "batch size mismatch");
+    TORCH_CHECK(k_scale.size(0) == batch_size, "batch size mismatch");
+    
+    auto opts = k_rope.options();
+    at::Tensor k_lora_deq = torch::empty({batch_size, 1, dim_lora}, opts);
+    at::Tensor k_rope_deq = torch::empty({batch_size, 1, dim_rope}, opts);
+    
+    at::cuda::CUDAGuard device_guard{(char)k_rope.get_device()};
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    
+    // Flatten to [batch_size, dim]
+    auto k_lora_fp8_flat = k_lora_fp8.view({batch_size, dim_lora});
+    auto k_rope_flat = k_rope.view({batch_size, dim_rope});
+    auto k_scale_flat = k_scale.view({batch_size});
+    auto k_lora_deq_flat = k_lora_deq.view({batch_size, dim_lora});
+    auto k_rope_deq_flat = k_rope_deq.view({batch_size, dim_rope});
+    
+    if (base_dtype == torch::kBFloat16) {
+        invoke_dequantize_fused(
+            (const __nv_fp8_e4m3*)k_lora_fp8_flat.data_ptr(),
+            (const __nv_bfloat16*)k_rope_flat.data_ptr(),
+            (const float*)k_scale_flat.data_ptr(),
+            (__nv_bfloat16*)k_lora_deq_flat.data_ptr(),
+            (__nv_bfloat16*)k_rope_deq_flat.data_ptr(),
+            batch_size,
+            dim_lora,
+            dim_rope,
+            stream);
+    } else if (base_dtype == torch::kHalf) {
+        invoke_dequantize_fused(
+            (const __nv_fp8_e4m3*)k_lora_fp8_flat.data_ptr(),
+            (const half*)k_rope_flat.data_ptr(),
+            (const float*)k_scale_flat.data_ptr(),
+            (half*)k_lora_deq_flat.data_ptr(),
+            (half*)k_rope_deq_flat.data_ptr(),
+            batch_size,
+            dim_lora,
+            dim_rope,
+            stream);
+    } else {
+        TORCH_CHECK(false, "Unsupported tensor dtype");
+    }
+    
+    return {k_lora_deq, k_rope_deq};
+}
+
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "FlashMLA";
     m.def("get_mla_metadata", &get_mla_metadata);
     m.def("fwd_kvcache_mla", &mha_fwd_kvcache_mla);
     m.def("fwd_mla_ckv_fp8_per_token", &mha_fwd_mla_ckv_fp8_per_token);
-    m.def("quant_and_save_cache", &quant_and_save_cache);
+    m.def("quantize_ckv_per_token_head", &quantize_ckv_per_token_head);
+    m.def("quantize_and_cache_k", &quantize_and_cache_k);
+    m.def("dequantize_ckv_fused", &dequantize_ckv_fused);
 }
