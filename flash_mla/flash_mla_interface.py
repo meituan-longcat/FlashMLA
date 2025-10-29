@@ -153,21 +153,29 @@ def quantize_and_cache_k(
         key, k_lora_cache, k_lora_scale_cache, k_rope_cache, indices, head_dim_v
     )
 
-def dequantize_ckv_fused(
-    k_lora_fp8: torch.Tensor,
-    k_rope: torch.Tensor,
-    k_scale: torch.Tensor,
+def dequantize_ckv_fused_indexed(
+    k_lora_cache: torch.Tensor,
+    k_rope_cache: torch.Tensor,
+    k_scale_cache: torch.Tensor,
+    indices: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    反量化融合kernel：将FP8的k_lora和BF16/FP16的k_rope反量化为相同dtype
-    
     Arguments:
-        k_lora_fp8: (batch_size, 1, dim_lora), dtype=torch.float8_e4m3fn.
-        k_rope: (batch_size, 1, dim_rope), dtype=torch.bfloat16 or torch.float16.
-        k_scale: (batch_size, 1, 1), dtype=torch.float32.
+        k_lora_cache: (cache_size, 1, dim_lora), dtype=torch.float8_e4m3fn.
+            完整的k_lora缓存
+        k_rope_cache: (cache_size, 1, dim_rope), dtype=torch.bfloat16 or torch.float16.
+            完整的k_rope缓存
+        k_scale_cache: (cache_size, 1, 1), dtype=torch.float32.
+            完整的scale缓存
+        indices: (num_queries,), dtype=torch.int32.
+            要读取的缓存索引位置
     
     Returns:
-        k_lora_deq: (batch_size, 1, dim_lora), dtype=torch.bfloat16 or torch.float16.
-        k_rope_deq: (batch_size, 1, dim_rope), dtype=torch.bfloat16 or torch.float16.
+        k_lora_deq: (num_queries, 1, dim_lora), dtype=torch.bfloat16 or torch.float16.
+            反量化后的k_lora
+        k_rope_deq: (num_queries, 1, dim_rope), dtype=torch.bfloat16 or torch.float16.
+            反量化后的k_rope
     """
-    return flash_mla_cuda.dequantize_ckv_fused(k_lora_fp8, k_rope, k_scale)
+    return flash_mla_cuda.dequantize_ckv_fused_indexed(
+        k_lora_cache, k_rope_cache, k_scale_cache, indices
+    )

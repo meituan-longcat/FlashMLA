@@ -524,66 +524,84 @@ quantize_and_cache_k(
 }
 
 std::vector<at::Tensor>
-dequantize_ckv_fused(
-    torch::Tensor& k_lora_fp8,     // [batch_size, 1, dim_lora], dtype=torch.float8_e4m3fn
-    torch::Tensor& k_rope,          // [batch_size, 1, dim_rope], dtype=torch.bfloat16/half
-    torch::Tensor& k_scale)         // [batch_size, 1, 1], dtype=torch.float32
+dequantize_ckv_fused_indexed(
+    torch::Tensor& k_lora_cache,        // [cache_size, 1, dim_lora], dtype=torch.float8_e4m3fn
+    torch::Tensor& k_rope_cache,        // [cache_size, 1, dim_rope], dtype=torch.bfloat16/half
+    torch::Tensor& k_scale_cache,       // [cache_size, 1, 1], dtype=torch.float32
+    torch::Tensor& indices)             // [num_queries], dtype=torch.int32
 {
-    auto base_dtype = k_rope.dtype();
+    auto base_dtype = k_rope_cache.dtype();
     TORCH_CHECK(base_dtype == torch::kBFloat16 || base_dtype == torch::kHalf);
-    TORCH_CHECK(k_lora_fp8.dtype() == torch::kFloat8_e4m3fn, "k_lora_fp8 must be float8_e4m3fn");
-    TORCH_CHECK(k_scale.dtype() == torch::kFloat32, "k_scale must be float32");
+    TORCH_CHECK(k_lora_cache.dtype() == torch::kFloat8_e4m3fn, "k_lora_cache must be float8_e4m3fn");
+    TORCH_CHECK(k_scale_cache.dtype() == torch::kFloat32, "k_scale_cache must be float32");
+    TORCH_CHECK(indices.dtype() == torch::kInt32, "indices must be int32");
     
-    CHECK_DEVICE(k_lora_fp8);
-    CHECK_DEVICE(k_rope);
-    CHECK_DEVICE(k_scale);
-    CHECK_CONTIGUOUS(k_lora_fp8);
-    CHECK_CONTIGUOUS(k_rope);
-    CHECK_CONTIGUOUS(k_scale);
+    CHECK_DEVICE(k_lora_cache);
+    CHECK_DEVICE(k_rope_cache);
+    CHECK_DEVICE(k_scale_cache);
+    CHECK_DEVICE(indices);
+    CHECK_CONTIGUOUS(k_lora_cache);
+    CHECK_CONTIGUOUS(k_rope_cache);
+    CHECK_CONTIGUOUS(k_scale_cache);
+    CHECK_CONTIGUOUS(indices);
     
-    const int batch_size = k_lora_fp8.size(0);
-    const int dim_lora = k_lora_fp8.size(2);
-    const int dim_rope = k_rope.size(2);
+    const int cache_size = k_lora_cache.size(0);
+    const int dim_lora = k_lora_cache.size(2);
+    const int dim_rope = k_rope_cache.size(2);
+    const int num_queries = indices.size(0);
     
-    TORCH_CHECK(k_lora_fp8.size(1) == 1, "k_lora_fp8 must have shape [batch_size, 1, dim_lora]");
-    TORCH_CHECK(k_rope.size(1) == 1, "k_rope must have shape [batch_size, 1, dim_rope]");
-    TORCH_CHECK(k_scale.size(1) == 1 && k_scale.size(2) == 1, "k_scale must have shape [batch_size, 1, 1]");
-    TORCH_CHECK(k_rope.size(0) == batch_size, "batch size mismatch");
-    TORCH_CHECK(k_scale.size(0) == batch_size, "batch size mismatch");
+    TORCH_CHECK(k_lora_cache.size(1) == 1, "k_lora_cache must have shape [cache_size, 1, dim_lora]");
+    TORCH_CHECK(k_rope_cache.size(1) == 1, "k_rope_cache must have shape [cache_size, 1, dim_rope]");
+    TORCH_CHECK(k_scale_cache.size(1) == 1 && k_scale_cache.size(2) == 1, "k_scale_cache must have shape [cache_size, 1, 1]");
+    TORCH_CHECK(k_rope_cache.size(0) == cache_size, "cache size mismatch");
+    TORCH_CHECK(k_scale_cache.size(0) == cache_size, "cache size mismatch");
     
-    auto opts = k_rope.options();
-    at::Tensor k_lora_deq = torch::empty({batch_size, 1, dim_lora}, opts);
-    at::Tensor k_rope_deq = torch::empty({batch_size, 1, dim_rope}, opts);
+    auto opts = k_rope_cache.options();
+    at::Tensor k_lora_deq = torch::empty({num_queries, 1, dim_lora}, opts);
+    at::Tensor k_rope_deq = torch::empty({num_queries, 1, dim_rope}, opts);
     
-    at::cuda::CUDAGuard device_guard{(char)k_rope.get_device()};
+    at::cuda::CUDAGuard device_guard{(char)k_rope_cache.get_device()};
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     
-    // Flatten to [batch_size, dim]
-    auto k_lora_fp8_flat = k_lora_fp8.view({batch_size, dim_lora});
-    auto k_rope_flat = k_rope.view({batch_size, dim_rope});
-    auto k_scale_flat = k_scale.view({batch_size});
-    auto k_lora_deq_flat = k_lora_deq.view({batch_size, dim_lora});
-    auto k_rope_deq_flat = k_rope_deq.view({batch_size, dim_rope});
+    // Flatten caches to [cache_size, dim]
+    auto k_lora_cache_flat = k_lora_cache.view({cache_size, dim_lora});
+    auto k_rope_cache_flat = k_rope_cache.view({cache_size, dim_rope});
+    auto k_scale_cache_flat = k_scale_cache.view({cache_size});
+    auto k_lora_deq_flat = k_lora_deq.view({num_queries, dim_lora});
+    auto k_rope_deq_flat = k_rope_deq.view({num_queries, dim_rope});
+    
+    // Strides for cache access
+    const int k_lora_stride = dim_lora;
+    const int k_rope_stride = dim_rope;
+    const int k_scale_stride = 1;
     
     if (base_dtype == torch::kBFloat16) {
-        invoke_dequantize_fused(
-            (const __nv_fp8_e4m3*)k_lora_fp8_flat.data_ptr(),
-            (const __nv_bfloat16*)k_rope_flat.data_ptr(),
-            (const float*)k_scale_flat.data_ptr(),
+        invoke_dequantize_fused_indexed(
+            (const __nv_fp8_e4m3*)k_lora_cache_flat.data_ptr(),
+            (const __nv_bfloat16*)k_rope_cache_flat.data_ptr(),
+            (const float*)k_scale_cache_flat.data_ptr(),
+            (const int*)indices.data_ptr(),
             (__nv_bfloat16*)k_lora_deq_flat.data_ptr(),
             (__nv_bfloat16*)k_rope_deq_flat.data_ptr(),
-            batch_size,
+            num_queries,
+            k_lora_stride,
+            k_scale_stride,
+            k_rope_stride,
             dim_lora,
             dim_rope,
             stream);
     } else if (base_dtype == torch::kHalf) {
-        invoke_dequantize_fused(
-            (const __nv_fp8_e4m3*)k_lora_fp8_flat.data_ptr(),
-            (const half*)k_rope_flat.data_ptr(),
-            (const float*)k_scale_flat.data_ptr(),
+        invoke_dequantize_fused_indexed(
+            (const __nv_fp8_e4m3*)k_lora_cache_flat.data_ptr(),
+            (const half*)k_rope_cache_flat.data_ptr(),
+            (const float*)k_scale_cache_flat.data_ptr(),
+            (const int*)indices.data_ptr(),
             (half*)k_lora_deq_flat.data_ptr(),
             (half*)k_rope_deq_flat.data_ptr(),
-            batch_size,
+            num_queries,
+            k_lora_stride,
+            k_scale_stride,
+            k_rope_stride,
             dim_lora,
             dim_rope,
             stream);
@@ -602,5 +620,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fwd_mla_ckv_fp8_per_token", &mha_fwd_mla_ckv_fp8_per_token);
     m.def("quantize_ckv_per_token_head", &quantize_ckv_per_token_head);
     m.def("quantize_and_cache_k", &quantize_and_cache_k);
-    m.def("dequantize_ckv_fused", &dequantize_ckv_fused);
+    m.def("dequantize_ckv_fused_indexed", &dequantize_ckv_fused_indexed);
 }

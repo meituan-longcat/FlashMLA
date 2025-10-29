@@ -271,13 +271,17 @@ INSTANTIATE_INVOKE_QUANTIZE_AND_CACHE_K(half);
 
 
 template <typename T>
-__global__ void dequantize_fused_kernel(
-    const __nv_fp8_e4m3* k_lora_fp8_ptr,
-    const T* k_rope_ptr,
-    const float* k_scale_ptr,
+__global__ void dequantize_fused_indexed_kernel(
+    const __nv_fp8_e4m3* k_lora_cache_ptr,
+    const T* k_rope_cache_ptr,
+    const float* k_scale_cache_ptr,
+    const int* indices_ptr,
     T* k_lora_deq_ptr,
     T* k_rope_deq_ptr,
-    const int batch_size,
+    const int num_queries,
+    const int k_lora_cache_stride,
+    const int k_scale_cache_stride,
+    const int k_rope_cache_stride,
     const int dim_lora,
     const int dim_rope)
 {
@@ -289,27 +293,35 @@ __global__ void dequantize_fused_kernel(
     
     const int warp_id = threadIdx.x / WARP_SIZE;
     const int lane_id = threadIdx.x % WARP_SIZE;
-    const int batch_id = blockIdx.x;
+    const int query_id = blockIdx.x;
     
-    if (batch_id >= batch_size) return;
+    if (query_id >= num_queries) return;
     
-
+    // 使用 shared memory 存储索引，block 内所有线程共享
+    __shared__ int cache_idx;
+    if (threadIdx.x == 0) {
+        cache_idx = __ldg(&indices_ptr[query_id]);
+    }
+    __syncthreads();
+    
+    // 读取 scale，使用 __ldg 优化只读访问
     float scale;
     if (lane_id == 0) {
-        scale = k_scale_ptr[batch_id];
+        scale = __ldg(&k_scale_cache_ptr[cache_idx * k_scale_cache_stride]);
     }
     scale = __shfl_sync(0xffffffff, scale, 0);  // Broadcast within warp
     
-    const __nv_fp8_e4m3* lora_input_ptr = k_lora_fp8_ptr + batch_id * DIM_LORA;
-    T* lora_output_ptr = k_lora_deq_ptr + batch_id * DIM_LORA;
+    // 计算输入地址（从 cache 中根据索引读取）
+    const __nv_fp8_e4m3* lora_input_ptr = k_lora_cache_ptr + cache_idx * k_lora_cache_stride;
+    T* lora_output_ptr = k_lora_deq_ptr + query_id * DIM_LORA;
     
-
+    // 处理 k_lora 部分
     const int lora_base = warp_id * (DIM_LORA / WARP_NUM);
     const int lora_offset = lane_id * VEC_SIZE_FP8;
     const int lora_idx = lora_base + lora_offset;
     
-
-    uint fp8_vec = *reinterpret_cast<const uint*>(lora_input_ptr + lora_idx);
+    // 使用 __ldg 向量化读取 FP8 数据
+    uint fp8_vec = __ldg(reinterpret_cast<const uint*>(lora_input_ptr + lora_idx));
     __nv_fp8_e4m3* fp8_arr = reinterpret_cast<__nv_fp8_e4m3*>(&fp8_vec);
     
     T output_vec[VEC_SIZE_FP8];
@@ -322,15 +334,17 @@ __global__ void dequantize_fused_kernel(
     *reinterpret_cast<uint2*>(lora_output_ptr + lora_idx) = 
         *reinterpret_cast<uint2*>(output_vec);
     
-    const T* rope_input_ptr = k_rope_ptr + batch_id * DIM_ROPE;
-    T* rope_output_ptr = k_rope_deq_ptr + batch_id * DIM_ROPE;
+    // 处理 k_rope 部分
+    const T* rope_input_ptr = k_rope_cache_ptr + cache_idx * k_rope_cache_stride;
+    T* rope_output_ptr = k_rope_deq_ptr + query_id * DIM_ROPE;
     
     const int rope_base = warp_id * (DIM_ROPE / WARP_NUM);
     const int rope_offset = lane_id * VEC_SIZE_T;
     const int rope_idx = rope_base + rope_offset;
     
     if (lane_id < (DIM_ROPE / WARP_NUM / VEC_SIZE_T)) {
-        uint rope_vec = *reinterpret_cast<const uint*>(rope_input_ptr + rope_idx);
+        // 使用 __ldg 向量化读取 rope 数据
+        uint rope_vec = __ldg(reinterpret_cast<const uint*>(rope_input_ptr + rope_idx));
         T* rope_arr = reinterpret_cast<T*>(&rope_vec);
         
         T rope_output[VEC_SIZE_T];
@@ -346,46 +360,58 @@ __global__ void dequantize_fused_kernel(
 }
 
 template <typename T>
-void invoke_dequantize_fused(
-    const __nv_fp8_e4m3* k_lora_fp8_ptr,
-    const T* k_rope_ptr,
-    const float* k_scale_ptr,
+void invoke_dequantize_fused_indexed(
+    const __nv_fp8_e4m3* k_lora_cache_ptr,
+    const T* k_rope_cache_ptr,
+    const float* k_scale_cache_ptr,
+    const int* indices_ptr,
     T* k_lora_deq_ptr,
     T* k_rope_deq_ptr,
-    const int batch_size,
+    const int num_queries,
+    const int k_lora_cache_stride,
+    const int k_scale_cache_stride,
+    const int k_rope_cache_stride,
     const int dim_lora,
     const int dim_rope,
     cudaStream_t stream)
 {
     const int warp_num = 4;
     const int thread_num = warp_num * WARP_SIZE;
-    const int block_num = batch_size;
-    dequantize_fused_kernel<<<block_num, thread_num, 0, stream>>>(
-        k_lora_fp8_ptr,
-        k_rope_ptr,
-        k_scale_ptr,
+    const int block_num = num_queries;
+    dequantize_fused_indexed_kernel<<<block_num, thread_num, 0, stream>>>(
+        k_lora_cache_ptr,
+        k_rope_cache_ptr,
+        k_scale_cache_ptr,
+        indices_ptr,
         k_lora_deq_ptr,
         k_rope_deq_ptr,
-        batch_size,
+        num_queries,
+        k_lora_cache_stride,
+        k_scale_cache_stride,
+        k_rope_cache_stride,
         dim_lora,
         dim_rope);
 }
 
-#define INSTANTIATE_INVOKE_DEQUANTIZE_FUSED(T)    \
-template void invoke_dequantize_fused<T>(   \
-    const __nv_fp8_e4m3* k_lora_fp8_ptr,                             \
-    const T* k_rope_ptr,                        \
-    const float* k_scale_ptr,               \
+#define INSTANTIATE_INVOKE_DEQUANTIZE_FUSED_INDEXED(T)    \
+template void invoke_dequantize_fused_indexed<T>(   \
+    const __nv_fp8_e4m3* k_lora_cache_ptr,                             \
+    const T* k_rope_cache_ptr,                        \
+    const float* k_scale_cache_ptr,               \
+    const int* indices_ptr,                       \
     T* k_lora_deq_ptr,                    \
     T* k_rope_deq_ptr,                    \
-    const int batch_size,                              \
-    const int dim_lora,                             \
+    const int num_queries,                              \
+    const int k_lora_cache_stride,                             \
+    const int k_scale_cache_stride,                           \
+    const int k_rope_cache_stride,                           \
+    const int dim_lora,                           \
     const int dim_rope,                           \
     cudaStream_t stream)
-INSTANTIATE_INVOKE_DEQUANTIZE_FUSED(__nv_bfloat16);
+INSTANTIATE_INVOKE_DEQUANTIZE_FUSED_INDEXED(__nv_bfloat16);
 #ifndef FLASH_MLA_DISABLE_FP16
-INSTANTIATE_INVOKE_DEQUANTIZE_FUSED(half);
+INSTANTIATE_INVOKE_DEQUANTIZE_FUSED_INDEXED(half);
 #endif
-#undef INSTANTIATE_INVOKE_DEQUANTIZE_FUSED
+#undef INSTANTIATE_INVOKE_DEQUANTIZE_FUSED_INDEXED
 
 

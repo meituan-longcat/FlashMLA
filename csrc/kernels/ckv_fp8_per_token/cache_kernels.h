@@ -30,13 +30,17 @@ void invoke_quantize_and_cache_k(
     cudaStream_t stream);
 
 template <typename T>
-void invoke_dequantize_fused(
-    const __nv_fp8_e4m3* k_lora_fp8_ptr,
-    const T* k_rope_ptr,
-    const float* k_scale_ptr,
+void invoke_dequantize_fused_indexed(
+    const __nv_fp8_e4m3* k_lora_cache_ptr,
+    const T* k_rope_cache_ptr,
+    const float* k_scale_cache_ptr,
+    const int* indices_ptr,
     T* k_lora_deq_ptr,
     T* k_rope_deq_ptr,
-    const int batch_size,
+    const int num_queries,
+    const int k_lora_cache_stride,
+    const int k_scale_cache_stride,
+    const int k_rope_cache_stride,
     const int dim_lora,
     const int dim_rope,
     cudaStream_t stream);
