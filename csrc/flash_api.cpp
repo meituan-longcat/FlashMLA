@@ -439,6 +439,9 @@ quantize_ckv_per_token_head(
             head_dim_v,
             stream);
     } else if (base_dtype == torch::kHalf) {
+#ifdef FLASH_MLA_DISABLE_FP16
+        TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
+#else
         invoke_quantize_single(
             (const half*)flat.data_ptr(),
             (__nv_fp8_e4m3*)nope_flat.data_ptr(),
@@ -448,6 +451,7 @@ quantize_ckv_per_token_head(
             (int)head_dim,
             head_dim_v,
             stream);
+#endif
     } else {
         TORCH_CHECK(false, "Unsupported tensor dtype");
     }
@@ -503,6 +507,9 @@ quantize_and_cache_k(
             head_dim_v,
             stream);
     } else if (base_dtype == torch::kHalf) {
+#ifdef FLASH_MLA_DISABLE_FP16
+        TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
+#else
         invoke_quantize_and_cache_k(
             (const half*)flat_key.data_ptr(),
             (const int*)indices.data_ptr(),
@@ -516,6 +523,7 @@ quantize_and_cache_k(
             (int)head_dim,
             head_dim_v,
             stream);
+#endif
     } else {
         TORCH_CHECK(false, "Unsupported tensor dtype");
     }
@@ -591,6 +599,9 @@ dequantize_ckv_fused_indexed(
             dim_rope,
             stream);
     } else if (base_dtype == torch::kHalf) {
+#ifdef FLASH_MLA_DISABLE_FP16
+        TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
+#else
         invoke_dequantize_fused_indexed(
             (const __nv_fp8_e4m3*)k_lora_cache_flat.data_ptr(),
             (const half*)k_rope_cache_flat.data_ptr(),
@@ -605,6 +616,7 @@ dequantize_ckv_fused_indexed(
             dim_lora,
             dim_rope,
             stream);
+#endif
     } else {
         TORCH_CHECK(false, "Unsupported tensor dtype");
     }
