@@ -6,7 +6,7 @@ import random
 import torch
 import triton
 
-from flash_mla import dequantize_ckv_fused_indexed
+from flash_mla_fp8 import dequantize_ckv_fused_indexed
 
 
 def generate_random_tensor_with_varying_ranges(
@@ -334,6 +334,142 @@ def test_fp16_support():
     print("✅ FP16支持测试通过")
 
 
+@torch.inference_mode()
+def test_max_num_tokens_parameter(torch_dtype=torch.bfloat16):
+    """测试 max_num_tokens 参数（用于 CUDA graph 兼容性）"""
+    print("\n" + "=" * 80)
+    print("测试 max_num_tokens 参数")
+    print("=" * 80)
+    
+    cache_size = 4096
+    dim_lora = 512
+    dim_rope = 64
+    
+    # 准备cache数据
+    k_lora_cache_fp32 = torch.randn(cache_size, 1, dim_lora)
+    k_rope_cache_fp32 = torch.randn(cache_size, 1, dim_rope)
+    k_scale_cache = (torch.rand(cache_size, 1, 1) * 0.1 + 0.01).to(torch.float32)
+    
+    k_lora_fp8_cache = k_lora_cache_fp32.to(torch.float8_e4m3fn)
+    k_rope_cache = k_rope_cache_fp32.to(torch_dtype)
+    
+    # 测试用例1: max_num_tokens = -1 (不使用，应该使用实际的 num_queries)
+    print("\n测试用例1: max_num_tokens = -1 (默认行为)")
+    num_queries = 128
+    indices = torch.randint(0, cache_size, (num_queries,), dtype=torch.int32)
+    
+    # 参考实现
+    indices_long = indices.long()
+    k_lora_indexed = k_lora_cache_fp32[indices_long].to(torch.float8_e4m3fn)
+    k_rope_indexed = k_rope_cache_fp32[indices_long].to(torch_dtype)
+    k_scale_indexed = k_scale_cache[indices_long]
+    
+    k_lora_ref = k_lora_indexed.view(torch.uint8).view(torch.float8_e4m3fn).float()
+    k_rope_ref = k_rope_indexed.float()
+    k_lora_deq_ref = (k_lora_ref * k_scale_indexed).to(torch_dtype).contiguous()
+    k_rope_deq_ref = (k_rope_ref * k_scale_indexed).to(torch_dtype).contiguous()
+    
+    # 不使用 max_num_tokens (默认 -1)
+    k_lora_deq_cuda1, k_rope_deq_cuda1 = dequantize_ckv_fused_indexed(
+        k_lora_fp8_cache, k_rope_cache, k_scale_cache, indices, max_num_tokens=-1
+    )
+    
+    cal_diff(k_lora_deq_cuda1, k_lora_deq_ref, "  k_lora_deq (max_num_tokens=-1)")
+    cal_diff(k_rope_deq_cuda1, k_rope_deq_ref, "  k_rope_deq (max_num_tokens=-1)")
+    print("✅ 测试用例1通过")
+    
+    # 测试用例2: max_num_tokens > num_queries (模拟 CUDA graph 场景)
+    print("\n测试用例2: max_num_tokens > num_queries (CUDA graph 场景)")
+    max_num_tokens = 256  # 大于实际的 num_queries=128
+    
+    k_lora_deq_cuda2, k_rope_deq_cuda2 = dequantize_ckv_fused_indexed(
+        k_lora_fp8_cache, k_rope_cache, k_scale_cache, indices, max_num_tokens=max_num_tokens
+    )
+    
+    # 结果应该与参考实现相同（因为实际处理的还是 num_queries 个）
+    cal_diff(k_lora_deq_cuda2, k_lora_deq_ref, f"  k_lora_deq (max_num_tokens={max_num_tokens})")
+    cal_diff(k_rope_deq_cuda2, k_rope_deq_ref, f"  k_rope_deq (max_num_tokens={max_num_tokens})")
+    print("✅ 测试用例2通过")
+    
+    # 测试用例3: max_num_tokens < num_queries (边界情况)
+    print("\n测试用例3: max_num_tokens < num_queries (边界情况)")
+    num_queries_large = 256
+    indices_large = torch.randint(0, cache_size, (num_queries_large,), dtype=torch.int32)
+    max_num_tokens_small = 128
+    
+    # 参考实现
+    indices_long_large = indices_large.long()
+    k_lora_indexed_large = k_lora_cache_fp32[indices_long_large].to(torch.float8_e4m3fn)
+    k_rope_indexed_large = k_rope_cache_fp32[indices_long_large].to(torch_dtype)
+    k_scale_indexed_large = k_scale_cache[indices_long_large]
+    
+    k_lora_ref_large = k_lora_indexed_large.view(torch.uint8).view(torch.float8_e4m3fn).float()
+    k_rope_ref_large = k_rope_indexed_large.float()
+    k_lora_deq_ref_large = (k_lora_ref_large * k_scale_indexed_large).to(torch_dtype).contiguous()
+    k_rope_deq_ref_large = (k_rope_ref_large * k_scale_indexed_large).to(torch_dtype).contiguous()
+    
+    # 使用较小的 max_num_tokens
+    k_lora_deq_cuda3, k_rope_deq_cuda3 = dequantize_ckv_fused_indexed(
+        k_lora_fp8_cache, k_rope_cache, k_scale_cache, indices_large, max_num_tokens=max_num_tokens_small
+    )
+    
+    # 结果应该仍然处理所有 num_queries 个（因为 kernel 内部使用实际的 num_queries）
+    cal_diff(k_lora_deq_cuda3, k_lora_deq_ref_large, f"  k_lora_deq (max_num_tokens={max_num_tokens_small} < num_queries={num_queries_large})")
+    cal_diff(k_rope_deq_cuda3, k_rope_deq_ref_large, f"  k_rope_deq (max_num_tokens={max_num_tokens_small} < num_queries={num_queries_large})")
+    print("✅ 测试用例3通过")
+    
+    # 测试用例4: max_num_tokens 超过 65535 限制（多模态大batch场景）
+    print("\n测试用例4: max_num_tokens 超过 65535 限制（多模态场景）")
+    num_queries_normal = 100
+    indices_normal = torch.randint(0, cache_size, (num_queries_normal,), dtype=torch.int32)
+    max_num_tokens_large = 100000  # 超过 65535 限制
+    
+    # 参考实现
+    indices_long_normal = indices_normal.long()
+    k_lora_indexed_normal = k_lora_cache_fp32[indices_long_normal].to(torch.float8_e4m3fn)
+    k_rope_indexed_normal = k_rope_cache_fp32[indices_long_normal].to(torch_dtype)
+    k_scale_indexed_normal = k_scale_cache[indices_long_normal]
+    
+    k_lora_ref_normal = k_lora_indexed_normal.view(torch.uint8).view(torch.float8_e4m3fn).float()
+    k_rope_ref_normal = k_rope_indexed_normal.float()
+    k_lora_deq_ref_normal = (k_lora_ref_normal * k_scale_indexed_normal).to(torch_dtype).contiguous()
+    k_rope_deq_ref_normal = (k_rope_ref_normal * k_scale_indexed_normal).to(torch_dtype).contiguous()
+    
+    # 使用很大的 max_num_tokens（应该被限制到 65535）
+    k_lora_deq_cuda4, k_rope_deq_cuda4 = dequantize_ckv_fused_indexed(
+        k_lora_fp8_cache, k_rope_cache, k_scale_cache, indices_normal, max_num_tokens=max_num_tokens_large
+    )
+    
+    # 结果应该仍然正确（因为 kernel 内部使用实际的 num_queries）
+    cal_diff(k_lora_deq_cuda4, k_lora_deq_ref_normal, f"  k_lora_deq (max_num_tokens={max_num_tokens_large})")
+    cal_diff(k_rope_deq_cuda4, k_rope_deq_ref_normal, f"  k_rope_deq (max_num_tokens={max_num_tokens_large})")
+    print("✅ 测试用例4通过")
+    
+    # 测试用例5: 验证不同 max_num_tokens 值的结果一致性
+    print("\n测试用例5: 验证不同 max_num_tokens 值的结果一致性")
+    num_queries_test = 64
+    indices_test = torch.randint(0, cache_size, (num_queries_test,), dtype=torch.int32)
+    
+    # 使用不同的 max_num_tokens 值，结果应该相同
+    results = []
+    for max_tokens in [-1, 64, 128, 256, 1000]:
+        k_lora_deq, k_rope_deq = dequantize_ckv_fused_indexed(
+            k_lora_fp8_cache, k_rope_cache, k_scale_cache, indices_test, max_num_tokens=max_tokens
+        )
+        results.append((k_lora_deq, k_rope_deq))
+    
+    # 验证所有结果都相同
+    for i in range(1, len(results)):
+        assert torch.allclose(results[0][0], results[i][0], atol=1e-3), \
+            f"k_lora_deq 结果不一致: max_num_tokens={[-1, 64, 128, 256, 1000][i]}"
+        assert torch.allclose(results[0][1], results[i][1], atol=1e-3), \
+            f"k_rope_deq 结果不一致: max_num_tokens={[-1, 64, 128, 256, 1000][i]}"
+    
+    print("✅ 测试用例5通过：所有 max_num_tokens 值产生相同结果")
+    
+    print("\n✅ max_num_tokens 参数测试全部通过")
+
+
 def main(torch_dtype):
     """主测试函数"""
     device = torch.device("cuda:0")
@@ -376,6 +512,9 @@ def main(torch_dtype):
     # FP16支持测试
     if torch_dtype == torch.bfloat16:
         test_fp16_support()
+    
+    # max_num_tokens 参数测试（用于 CUDA graph 兼容性）
+    test_max_num_tokens_parameter(torch_dtype)
     
     print("\n" + "=" * 80)
     print("✅ 所有测试通过!")

@@ -41,7 +41,7 @@ else:
 ext_modules = []
 ext_modules.append(
     CUDAExtension(
-        name="flash_mla_cuda",
+        name="flash_mla_fp8_cuda",
         sources=[
             "csrc/flash_api.cpp",
             "csrc/kernels/get_mla_metadata.cu",
@@ -90,9 +90,9 @@ except Exception as _:
 
 
 setup(
-    name="flash_mla",
+    name="flash_mla_fp8",
     version="1.0.0" + rev,
-    packages=find_packages(include=['flash_mla']),
+    packages=find_packages(include=['flash_mla_fp8']),
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension},
 )

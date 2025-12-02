@@ -2,7 +2,7 @@ from typing import Optional, Tuple
 
 import torch
 
-import flash_mla_cuda
+import flash_mla_fp8_cuda
 
 
 def get_mla_metadata(
@@ -20,7 +20,7 @@ def get_mla_metadata(
         tile_scheduler_metadata: (num_sm_parts, TileSchedulerMetaDataSize), dtype torch.int32.
         num_splits: (batch_size + 1), dtype torch.int32.
     """
-    return flash_mla_cuda.get_mla_metadata(cache_seqlens, num_heads_per_head_k, num_heads_k)
+    return flash_mla_fp8_cuda.get_mla_metadata(cache_seqlens, num_heads_per_head_k, num_heads_k)
 
 
 def flash_mla_with_kvcache(
@@ -52,7 +52,7 @@ def flash_mla_with_kvcache(
     """
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
-    out, softmax_lse = flash_mla_cuda.fwd_kvcache_mla(
+    out, softmax_lse = flash_mla_fp8_cuda.fwd_kvcache_mla(
         q,
         k_cache,
         head_dim_v,
@@ -102,7 +102,7 @@ def flash_mla_ckv_fp8_per_token(
     """
     if softmax_scale is None:
         softmax_scale = (q_nope.shape[-1] + q_rope.shape[-1]) ** (-0.5)
-    out, softmax_lse = flash_mla_cuda.fwd_mla_ckv_fp8_per_token(
+    out, softmax_lse = flash_mla_fp8_cuda.fwd_mla_ckv_fp8_per_token(
         q_nope,
         q_rope,
         k_cache_lora,
@@ -123,7 +123,7 @@ def quantize_ckv_per_token_head(
     tensor: torch.Tensor,
     head_dim_v: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return flash_mla_cuda.quantize_ckv_per_token_head(tensor, head_dim_v)
+    return flash_mla_fp8_cuda.quantize_ckv_per_token_head(tensor, head_dim_v)
 
 def quantize_and_cache_k(
     key: torch.Tensor,
@@ -149,7 +149,7 @@ def quantize_and_cache_k(
         k_lora_scale_cache: updated cache for quantization scales  
         k_rope_cache: updated cache for key rope part
     """
-    return flash_mla_cuda.quantize_and_cache_k(
+    return flash_mla_fp8_cuda.quantize_and_cache_k(
         key, k_lora_cache, k_lora_scale_cache, k_rope_cache, indices, head_dim_v
     )
 
@@ -158,6 +158,7 @@ def dequantize_ckv_fused_indexed(
     k_rope_cache: torch.Tensor,
     k_scale_cache: torch.Tensor,
     indices: torch.Tensor,
+    max_num_tokens: int = -1,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Arguments:
@@ -169,6 +170,9 @@ def dequantize_ckv_fused_indexed(
             完整的scale缓存
         indices: (num_queries,), dtype=torch.int32.
             要读取的缓存索引位置
+        max_num_tokens: int, 可选，默认为 -1。
+            用于 CUDA graph 的最大 token 数。如果 > 0，将使用此值来计算 block_num，
+            而不是使用实际的 num_queries。这确保了 CUDA graph 在捕获和重放时使用相同的 block_num。
     
     Returns:
         k_lora_deq: (num_queries, 1, dim_lora), dtype=torch.bfloat16 or torch.float16.
@@ -176,6 +180,6 @@ def dequantize_ckv_fused_indexed(
         k_rope_deq: (num_queries, 1, dim_rope), dtype=torch.bfloat16 or torch.float16.
             反量化后的k_rope
     """
-    return flash_mla_cuda.dequantize_ckv_fused_indexed(
-        k_lora_cache, k_rope_cache, k_scale_cache, indices
+    return flash_mla_fp8_cuda.dequantize_ckv_fused_indexed(
+        k_lora_cache, k_rope_cache, k_scale_cache, indices, max_num_tokens
     )

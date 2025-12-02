@@ -536,7 +536,8 @@ dequantize_ckv_fused_indexed(
     torch::Tensor& k_lora_cache,        // [cache_size, 1, dim_lora], dtype=torch.float8_e4m3fn
     torch::Tensor& k_rope_cache,        // [cache_size, 1, dim_rope], dtype=torch.bfloat16/half
     torch::Tensor& k_scale_cache,       // [cache_size, 1, 1], dtype=torch.float32
-    torch::Tensor& indices)             // [num_queries], dtype=torch.int32
+    torch::Tensor& indices,             // [num_queries], dtype=torch.int32
+    int max_num_tokens)                 // 用于 CUDA graph 的最大 token 数，-1 表示不使用
 {
     auto base_dtype = k_rope_cache.dtype();
     TORCH_CHECK(base_dtype == torch::kBFloat16 || base_dtype == torch::kHalf);
@@ -583,6 +584,10 @@ dequantize_ckv_fused_indexed(
     const int k_rope_stride = dim_rope;
     const int k_scale_stride = 1;
     
+    // 如果提供了 max_num_tokens，使用它来计算 block_num（用于 CUDA graph）
+    // 否则使用实际的 num_queries
+    const int num_tokens_for_block_num = (max_num_tokens > 0) ? max_num_tokens : num_queries;
+    
     if (base_dtype == torch::kBFloat16) {
         invoke_dequantize_fused_indexed(
             (const __nv_fp8_e4m3*)k_lora_cache_flat.data_ptr(),
@@ -592,6 +597,7 @@ dequantize_ckv_fused_indexed(
             (__nv_bfloat16*)k_lora_deq_flat.data_ptr(),
             (__nv_bfloat16*)k_rope_deq_flat.data_ptr(),
             num_queries,
+            num_tokens_for_block_num,  // 用于计算 block_num
             k_lora_stride,
             k_scale_stride,
             k_rope_stride,
@@ -610,6 +616,7 @@ dequantize_ckv_fused_indexed(
             (half*)k_lora_deq_flat.data_ptr(),
             (half*)k_rope_deq_flat.data_ptr(),
             num_queries,
+            num_tokens_for_block_num,  // 用于计算 block_num
             k_lora_stride,
             k_scale_stride,
             k_rope_stride,
@@ -632,5 +639,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fwd_mla_ckv_fp8_per_token", &mha_fwd_mla_ckv_fp8_per_token);
     m.def("quantize_ckv_per_token_head", &quantize_ckv_per_token_head);
     m.def("quantize_and_cache_k", &quantize_and_cache_k);
-    m.def("dequantize_ckv_fused_indexed", &dequantize_ckv_fused_indexed);
+    m.def("dequantize_ckv_fused_indexed", &dequantize_ckv_fused_indexed, 
+          py::arg("k_lora_cache"), py::arg("k_rope_cache"), py::arg("k_scale_cache"), 
+          py::arg("indices"), py::arg("max_num_tokens") = -1);
 }

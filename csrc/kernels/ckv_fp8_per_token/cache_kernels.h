@@ -38,6 +38,7 @@ void invoke_dequantize_fused_indexed(
     T* k_lora_deq_ptr,
     T* k_rope_deq_ptr,
     const int num_queries,
+    const int num_tokens_for_block_num,  // 用于计算 block_num（用于 CUDA graph）
     const int k_lora_cache_stride,
     const int k_scale_cache_stride,
     const int k_rope_cache_stride,

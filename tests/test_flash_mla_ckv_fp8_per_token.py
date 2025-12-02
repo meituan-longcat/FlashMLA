@@ -6,7 +6,7 @@ import torch
 import triton
 import pdb
 
-from flash_mla import flash_mla_ckv_fp8_per_token, get_mla_metadata
+from flash_mla_fp8 import flash_mla_ckv_fp8_per_token, get_mla_metadata
 
 
 def scaled_dot_product_attention(query, key, value, h_q, h_kv, is_causal=False):

@@ -6,7 +6,7 @@ import torch
 import triton
 import pdb
 
-from flash_mla import quantize_ckv_per_token_head, quantize_and_cache_k
+from flash_mla_fp8 import quantize_ckv_per_token_head, quantize_and_cache_k
 
 def generate_random_tensor_with_varying_ranges(
     num_vectors: int = 33,

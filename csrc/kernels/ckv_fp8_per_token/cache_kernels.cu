@@ -283,7 +283,8 @@ __global__ void dequantize_fused_indexed_kernel(
     const int k_scale_cache_stride,
     const int k_rope_cache_stride,
     const int dim_lora,
-    const int dim_rope)
+    const int dim_rope,
+    const int queries_per_block)
 {
     static constexpr int DIM_LORA = 512;
     static constexpr int DIM_ROPE = 64;
@@ -293,69 +294,77 @@ __global__ void dequantize_fused_indexed_kernel(
     
     const int warp_id = threadIdx.x / WARP_SIZE;
     const int lane_id = threadIdx.x % WARP_SIZE;
-    const int query_id = blockIdx.x;
-    
-    if (query_id >= num_queries) return;
+    const int base_query_id = blockIdx.x * queries_per_block;
     
     // 使用 shared memory 存储索引，block 内所有线程共享
     __shared__ int cache_idx;
-    if (threadIdx.x == 0) {
-        cache_idx = __ldg(&indices_ptr[query_id]);
-    }
-    __syncthreads();
     
-    // 读取 scale，使用 __ldg 优化只读访问
-    float scale;
-    if (lane_id == 0) {
-        scale = __ldg(&k_scale_cache_ptr[cache_idx * k_scale_cache_stride]);
-    }
-    scale = __shfl_sync(0xffffffff, scale, 0);  // Broadcast within warp
-    
-    // 计算输入地址（从 cache 中根据索引读取）
-    const __nv_fp8_e4m3* lora_input_ptr = k_lora_cache_ptr + cache_idx * k_lora_cache_stride;
-    T* lora_output_ptr = k_lora_deq_ptr + query_id * DIM_LORA;
-    
-    // 处理 k_lora 部分
-    const int lora_base = warp_id * (DIM_LORA / WARP_NUM);
-    const int lora_offset = lane_id * VEC_SIZE_FP8;
-    const int lora_idx = lora_base + lora_offset;
-    
-    // 使用 __ldg 向量化读取 FP8 数据
-    uint fp8_vec = __ldg(reinterpret_cast<const uint*>(lora_input_ptr + lora_idx));
-    __nv_fp8_e4m3* fp8_arr = reinterpret_cast<__nv_fp8_e4m3*>(&fp8_vec);
-    
-    T output_vec[VEC_SIZE_FP8];
-    #pragma unroll
-    for (int i = 0; i < VEC_SIZE_FP8; ++i) {
-        float val = float(fp8_arr[i]);
-        output_vec[i] = cuda_cast<T>(val * scale);
-    }
-    
-    *reinterpret_cast<uint2*>(lora_output_ptr + lora_idx) = 
-        *reinterpret_cast<uint2*>(output_vec);
-    
-    // 处理 k_rope 部分
-    const T* rope_input_ptr = k_rope_cache_ptr + cache_idx * k_rope_cache_stride;
-    T* rope_output_ptr = k_rope_deq_ptr + query_id * DIM_ROPE;
-    
-    const int rope_base = warp_id * (DIM_ROPE / WARP_NUM);
-    const int rope_offset = lane_id * VEC_SIZE_T;
-    const int rope_idx = rope_base + rope_offset;
-    
-    if (lane_id < (DIM_ROPE / WARP_NUM / VEC_SIZE_T)) {
-        // 使用 __ldg 向量化读取 rope 数据
-        uint rope_vec = __ldg(reinterpret_cast<const uint*>(rope_input_ptr + rope_idx));
-        T* rope_arr = reinterpret_cast<T*>(&rope_vec);
+    // 处理该 block 负责的所有查询
+    for (int q_offset = 0; q_offset < queries_per_block; ++q_offset) {
+        const int query_id = base_query_id + q_offset;
+        if (query_id >= num_queries) break;
         
-        T rope_output[VEC_SIZE_T];
+        // 读取当前查询的索引
+        if (threadIdx.x == 0) {
+            cache_idx = __ldg(&indices_ptr[query_id]);
+        }
+        __syncthreads();
+        
+        // 读取 scale，使用 __ldg 优化只读访问
+        float scale;
+        if (lane_id == 0) {
+            scale = __ldg(&k_scale_cache_ptr[cache_idx * k_scale_cache_stride]);
+        }
+        scale = __shfl_sync(0xffffffff, scale, 0);  // Broadcast within warp
+        
+        // 计算输入地址（从 cache 中根据索引读取）
+        const __nv_fp8_e4m3* lora_input_ptr = k_lora_cache_ptr + cache_idx * k_lora_cache_stride;
+        T* lora_output_ptr = k_lora_deq_ptr + query_id * DIM_LORA;
+        
+        // 处理 k_lora 部分
+        const int lora_base = warp_id * (DIM_LORA / WARP_NUM);
+        const int lora_offset = lane_id * VEC_SIZE_FP8;
+        const int lora_idx = lora_base + lora_offset;
+        
+        // 使用 __ldg 向量化读取 FP8 数据
+        uint fp8_vec = __ldg(reinterpret_cast<const uint*>(lora_input_ptr + lora_idx));
+        __nv_fp8_e4m3* fp8_arr = reinterpret_cast<__nv_fp8_e4m3*>(&fp8_vec);
+        
+        T output_vec[VEC_SIZE_FP8];
         #pragma unroll
-        for (int i = 0; i < VEC_SIZE_T; ++i) {
-            float val = float(rope_arr[i]);
-            rope_output[i] = cuda_cast<T>(val * scale);
+        for (int i = 0; i < VEC_SIZE_FP8; ++i) {
+            float val = float(fp8_arr[i]);
+            output_vec[i] = cuda_cast<T>(val * scale);
         }
         
-        *reinterpret_cast<uint*>(rope_output_ptr + rope_idx) = 
-            *reinterpret_cast<uint*>(rope_output);
+        *reinterpret_cast<uint2*>(lora_output_ptr + lora_idx) = 
+            *reinterpret_cast<uint2*>(output_vec);
+        
+        // 处理 k_rope 部分
+        const T* rope_input_ptr = k_rope_cache_ptr + cache_idx * k_rope_cache_stride;
+        T* rope_output_ptr = k_rope_deq_ptr + query_id * DIM_ROPE;
+        
+        const int rope_base = warp_id * (DIM_ROPE / WARP_NUM);
+        const int rope_offset = lane_id * VEC_SIZE_T;
+        const int rope_idx = rope_base + rope_offset;
+        
+        if (lane_id < (DIM_ROPE / WARP_NUM / VEC_SIZE_T)) {
+            // 使用 __ldg 向量化读取 rope 数据
+            uint rope_vec = __ldg(reinterpret_cast<const uint*>(rope_input_ptr + rope_idx));
+            T* rope_arr = reinterpret_cast<T*>(&rope_vec);
+            
+            T rope_output[VEC_SIZE_T];
+            #pragma unroll
+            for (int i = 0; i < VEC_SIZE_T; ++i) {
+                float val = float(rope_arr[i]);
+                rope_output[i] = cuda_cast<T>(val * scale);
+            }
+            
+            *reinterpret_cast<uint*>(rope_output_ptr + rope_idx) = 
+                *reinterpret_cast<uint*>(rope_output);
+        }
+        
+        __syncthreads();  // 确保当前查询处理完成后再处理下一个
     }
 }
 
@@ -368,6 +377,7 @@ void invoke_dequantize_fused_indexed(
     T* k_lora_deq_ptr,
     T* k_rope_deq_ptr,
     const int num_queries,
+    const int num_tokens_for_block_num,  // 用于计算 block_num（用于 CUDA graph）
     const int k_lora_cache_stride,
     const int k_scale_cache_stride,
     const int k_rope_cache_stride,
@@ -377,7 +387,25 @@ void invoke_dequantize_fused_indexed(
 {
     const int warp_num = 4;
     const int thread_num = warp_num * WARP_SIZE;
-    const int block_num = num_queries;
+    // 限制 block_num 的最大值，避免在多模态任务中启动过多 block 导致非法内存访问
+    // CUDA 对 block 数量有限制，通常最大为 65535 (2^16 - 1)
+    const int MAX_BLOCK_NUM = 65535;
+    int block_num, queries_per_block;
+    
+    // 首先基于 num_queries 计算需要的 block_num（确保能处理所有查询）
+    int required_block_num = (num_queries <= MAX_BLOCK_NUM) ? num_queries : MAX_BLOCK_NUM;
+    
+    // 如果提供了 num_tokens_for_block_num，使用它作为上限（用于 CUDA graph 兼容性）
+    // 但需要确保能处理所有 num_queries 个查询
+    if (num_tokens_for_block_num > 0 && num_tokens_for_block_num < required_block_num) {
+        // 使用 num_tokens_for_block_num 作为 block_num 上限，每个 block 需要处理多个查询
+        block_num = num_tokens_for_block_num;
+        queries_per_block = (num_queries + num_tokens_for_block_num - 1) / num_tokens_for_block_num;  // 向上取整
+    } else {
+        // 使用基于 num_queries 的计算结果
+        block_num = required_block_num;
+        queries_per_block = (num_queries <= MAX_BLOCK_NUM) ? 1 : (num_queries + MAX_BLOCK_NUM - 1) / MAX_BLOCK_NUM;  // 向上取整
+    }
     dequantize_fused_indexed_kernel<<<block_num, thread_num, 0, stream>>>(
         k_lora_cache_ptr,
         k_rope_cache_ptr,
@@ -390,7 +418,8 @@ void invoke_dequantize_fused_indexed(
         k_scale_cache_stride,
         k_rope_cache_stride,
         dim_lora,
-        dim_rope);
+        dim_rope,
+        queries_per_block);
 }
 
 #define INSTANTIATE_INVOKE_DEQUANTIZE_FUSED_INDEXED(T)    \
@@ -402,6 +431,7 @@ template void invoke_dequantize_fused_indexed<T>(   \
     T* k_lora_deq_ptr,                    \
     T* k_rope_deq_ptr,                    \
     const int num_queries,                              \
+    const int num_tokens_for_block_num,                           \
     const int k_lora_cache_stride,                             \
     const int k_scale_cache_stride,                           \
     const int k_rope_cache_stride,                           \
