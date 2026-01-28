@@ -8,6 +8,8 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cutlass/fast_math.h>
 
 #include "params.h"
@@ -359,10 +361,18 @@ fwd_kvcache_mla(
     }
 
     if (q_dtype == torch::kBFloat16) {
-        run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
+        if (batch_size <= 4){
+            run_low_latency_mla_combine_kernel<nv_bfloat16>(params, stream);
+        }else{
+            run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
+        }
     } else if (q_dtype == torch::kHalf) {
 #ifndef FLASH_MLA_DISABLE_FP16
-        run_flash_mla_combine_kernel<cutlass::half_t>(params, stream);
+        if (batch_size <= 4){
+            run_low_latency_mla_combine_kernel<half>(params, stream);
+        }else{
+            run_flash_mla_combine_kernel<cutlass::half_t>(params, stream);
+        }
 #endif
     } else {
         TORCH_CHECK(false, "Unsupported tensor dtype for query");

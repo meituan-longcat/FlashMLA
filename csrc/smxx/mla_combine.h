@@ -4,3 +4,6 @@
 
 template<typename ElementT>
 void run_flash_mla_combine_kernel(DecodingParams &params, cudaStream_t stream);
+
+template<typename ElementT>
+void run_low_latency_mla_combine_kernel(DecodingParams &params, cudaStream_t stream);

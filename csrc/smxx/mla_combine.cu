@@ -4,11 +4,15 @@
 #include <cutlass/cutlass.h>
 #include <cutlass/array.h>
 #include <cutlass/numeric_types.h>
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
 
+#include "vec.h"
 #include "params.h"
 #include "utils.h"
 
 using namespace cute;
+namespace cg = cooperative_groups;
 
 template<typename ElementT, int HEAD_DIM_V, int BLOCK_SIZE_M, int MAX_SPLITS, int NUM_THREADS>
 __global__ void __launch_bounds__(NUM_THREADS)
@@ -150,6 +154,132 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const DecodingParams params) {
     }
 }
 
+template<typename ElementT, int HEAD_DIM_V, int BLOCK_SIZE_M, int MAX_SPLITS, int NUM_THREADS, int NUM_WARPS_PER_SPLIT>
+__global__ void __launch_bounds__(NUM_THREADS)
+low_latency_mla_combine_kernel(__grid_constant__ const DecodingParams params){
+    static_assert(NUM_THREADS / BLOCK_SIZE_M == NUM_WARPS_PER_SPLIT * 32);
+    const int batch_idx = blockIdx.x;
+    const int m_block_idx = blockIdx.y;
+    const int threads_per_seq = NUM_WARPS_PER_SPLIT * 32;
+
+    // Each block handles a query
+    const int start_split_idx = __ldg(params.num_splits_ptr + batch_idx);
+    const int end_split_idx = __ldg(params.num_splits_ptr + batch_idx + 1);
+    // kv_splits_num
+    const int my_num_splits = end_split_idx - start_split_idx;
+    FLASH_DEVICE_ASSERT(my_num_splits <= MAX_SPLITS);
+    // Do nothing when num_splits == 1 cause there's no need to do combine 
+    if (my_num_splits == 1) {
+        return;
+    }
+
+    auto cta = cg::this_thread_block();
+    auto warp_group = cg::tiled_partition<threads_per_seq>(cta);
+
+    const int num_q_seqs = params.q_seq_per_hk * params.h_k;
+    const int num_cur_valid_q_seqs = min(BLOCK_SIZE_M, num_q_seqs - m_block_idx*BLOCK_SIZE_M);
+    Tensor gLseAccum = make_tensor(
+        make_gmem_ptr((float*)params.softmax_lseaccum_ptr + start_split_idx*num_q_seqs + m_block_idx*BLOCK_SIZE_M),
+        Shape<Int<MAX_SPLITS>, Int<BLOCK_SIZE_M>>{},
+        make_stride(num_q_seqs, _1{})
+    );
+    Tensor gLse = make_tensor(
+        make_gmem_ptr((float*)params.softmax_lse_ptr + batch_idx*num_q_seqs + m_block_idx*BLOCK_SIZE_M),
+        Shape<Int<BLOCK_SIZE_M>>{},
+        Stride<_1>{}
+    );
+    
+    extern __shared__ float smem_buf[];
+    Tensor sLseScale = make_tensor(
+        make_smem_ptr(smem_buf),
+        Shape<Int<BLOCK_SIZE_M>, Int<MAX_SPLITS>>{},
+        Stride<Int<MAX_SPLITS+1>, _1>{} // +1 to avoid bank conflict
+    );
+    
+    // Wait for the previous kernel (the MLA kernel) to finish
+    cudaGridDependencySynchronize();
+
+    if (warp_group.meta_group_rank() >= num_cur_valid_q_seqs)
+        return;
+
+    // Warp group i gathers LseAccum for seq #i
+    {
+        constexpr int NUM_LSE_PER_THREAD = cute::ceil_div(MAX_SPLITS, threads_per_seq);
+        float local_lse[NUM_LSE_PER_THREAD];
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < NUM_LSE_PER_THREAD; ++i) {
+            const int split_idx = i * threads_per_seq + warp_group.thread_rank();
+            const int seq_idx = threadIdx.x / threads_per_seq; 
+            local_lse[i] = (split_idx < my_num_splits) ? gLseAccum(split_idx, seq_idx) : -INFINITY;
+        }
+
+        float max_lse = -INFINITY;
+        CUTLASS_PRAGMA_UNROLL
+        // find local max lse in local thread
+        for (int i = 0; i < NUM_LSE_PER_THREAD; ++i)
+            max_lse = max(max_lse, local_lse[i]);
+        // reduce max lse in thread group
+        max_lse = cg::reduce(warp_group, max_lse, [](float a, float b) { return a > b ? a : b; });
+        max_lse = max_lse == -INFINITY ? 0.0f : max_lse;  // In case all local LSEs are -inf
+
+        // Calculate sum LSE
+        float sum_lse = 0;
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < NUM_LSE_PER_THREAD; ++i)
+            sum_lse = sum_lse + exp2f(local_lse[i] - max_lse);
+        // reduce sum
+        sum_lse = cg::reduce(warp_group, sum_lse, cg::plus<float>{});
+        float global_lse = (sum_lse == 0.f || sum_lse != sum_lse) ? INFINITY : log2f(sum_lse) + max_lse;
+        if (warp_group.thread_rank() == 0)
+            gLse(warp_group.meta_group_rank()) = global_lse / (float)M_LOG2E;
+
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < NUM_LSE_PER_THREAD; ++i) {
+            const int split_idx = i * threads_per_seq + warp_group.thread_rank();
+            const int seq_idx = threadIdx.x / threads_per_seq;
+            if (split_idx < my_num_splits) sLseScale(seq_idx, split_idx) = exp2f(local_lse[i] - global_lse);
+        }
+    }
+    warp_group.sync();
+
+    // Warp Group #i accumulates activation for seq #i
+    {
+    	int warp_group_idx = warp_group.meta_group_rank();
+        const int64_t row_offset_oaccum = (int64_t)(start_split_idx * num_q_seqs + m_block_idx * BLOCK_SIZE_M + warp_group_idx) * HEAD_DIM_V;
+        float* global_o_accum_ptr = reinterpret_cast<float *>(params.oaccum_ptr) + row_offset_oaccum;
+
+        static_assert(HEAD_DIM_V % threads_per_seq == 0);
+        constexpr int ELEMS_PER_THREAD = HEAD_DIM_V / threads_per_seq;
+        static_assert(ELEMS_PER_THREAD % 4 == 0);
+        
+        vec_t<float, ELEMS_PER_THREAD> result;
+        vec_t<float, ELEMS_PER_THREAD> global_o_accum;
+        result.fill(0.0);
+
+	const int64_t split_stride = (int64_t)num_q_seqs * HEAD_DIM_V;
+        #pragma unroll 4
+        for (int split = 0; split < my_num_splits; ++split) {
+            float lse_scale = sLseScale(warp_group_idx, split);
+            if (lse_scale != 0.f) {
+                global_o_accum.load(global_o_accum_ptr + warp_group.thread_rank() * ELEMS_PER_THREAD + split * split_stride);
+                global_o_accum.scale(lse_scale);
+                result.vec_add(global_o_accum);
+            }
+        }
+
+        cudaTriggerProgrammaticLaunchCompletion();
+        
+        const int q_seq_idx = m_block_idx*BLOCK_SIZE_M + warp_group_idx;
+        const int k_head_idx = q_seq_idx / params.q_seq_per_hk;
+        auto o_ptr = reinterpret_cast<ElementT *>(params.o_ptr) + batch_idx*params.o_batch_stride + k_head_idx*params.o_head_stride + (q_seq_idx%params.q_seq_per_hk)*params.o_row_stride;
+        vec_t<ElementT, ELEMS_PER_THREAD> out;
+#pragma unroll
+        for (int i = 0; i < ELEMS_PER_THREAD; ++i)
+            out[i] = static_cast<ElementT>(result[i]);
+        out.store(o_ptr + warp_group.thread_rank() * ELEMS_PER_THREAD);
+    }
+}
+
 
 #define MLA_NUM_SPLITS_SWITCH(NUM_SPLITS, NAME, ...)       \
     [&] {                                                  \
@@ -201,8 +331,38 @@ void run_flash_mla_combine_kernel(DecodingParams &params, cudaStream_t stream) {
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
+template<typename ElementT>
+void run_low_latency_mla_combine_kernel(DecodingParams &params, cudaStream_t stream){
+    static constexpr int HEAD_DIM_V = 512;
+    FLASH_ASSERT(params.d_v == HEAD_DIM_V);
+    MLA_NUM_SPLITS_SWITCH(params.num_sm_parts, NUM_SPLITS, [&] {
+        constexpr int BLOCK_SIZE_M = 4;
+        constexpr int NUM_WARPS_PER_SPLIT = 4;
+        constexpr int NUM_THREADS = BLOCK_SIZE_M * 32 * NUM_WARPS_PER_SPLIT;
+        constexpr size_t smem_size = BLOCK_SIZE_M*(NUM_SPLITS+1)*sizeof(float);
+        auto combine_kernel = &low_latency_mla_combine_kernel<ElementT, HEAD_DIM_V, BLOCK_SIZE_M, NUM_SPLITS, NUM_THREADS, NUM_WARPS_PER_SPLIT>;
+        CHECK_CUDA(cudaFuncSetAttribute(combine_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+        // Use cudaLaunchKernelEx to enable PDL (Programmatic Dependent Launch)
+        cudaLaunchAttribute attribute[1];
+        attribute[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attribute[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t combine_kernel_config = {
+            dim3(params.b, cute::ceil_div(params.h_k*params.q_seq_per_hk, BLOCK_SIZE_M), 1),
+            dim3(NUM_THREADS, 1, 1),
+            smem_size,
+            stream,
+            attribute,
+            1
+        };
+        cudaLaunchKernelEx(&combine_kernel_config, combine_kernel, params);
+    });
+    CHECK_CUDA_KERNEL_LAUNCH();
+}
+
 template void run_flash_mla_combine_kernel<cutlass::bfloat16_t>(DecodingParams &params, cudaStream_t stream);
+template void run_low_latency_mla_combine_kernel<nv_bfloat16>(DecodingParams &params, cudaStream_t stream);
 
 #ifndef FLASH_MLA_DISABLE_FP16
 template void run_flash_mla_combine_kernel<cutlass::half_t>(DecodingParams &params, cudaStream_t stream);
+template void run_low_latency_mla_combine_kernel<half>(DecodingParams &params, cudaStream_t stream);
 #endif
