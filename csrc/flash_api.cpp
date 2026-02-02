@@ -9,6 +9,11 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cutlass/fast_math.h>
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <type_traits>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include "kernels/config.h"
 #include "kernels/get_mla_metadata.h"
@@ -239,13 +244,21 @@ mha_fwd_kvcache_mla(
         [&]() {
             if (q_dtype == torch::kBFloat16) {
                 run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, BLOCK_SIZE_N>(params, stream);
-                run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
+                if (batch_size <= 4){
+                    run_low_latency_mla_combine_kernel<nv_bfloat16>(params, stream);
+                }else{
+                    run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
+                }
             } else if (q_dtype == torch::kHalf) {
         #ifdef FLASH_MLA_DISABLE_FP16
                 TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
         #else
                 run_flash_splitkv_mla_kernel<cutlass::half_t, BLOCK_SIZE_N>(params, stream);
-                run_flash_mla_combine_kernel<cutlass::half_t>(params, stream);
+                if (batch_size <= 4){
+                    run_low_latency_mla_combine_kernel<half>(params, stream);
+                }else{
+                    run_flash_mla_combine_kernel<cutlass::half_t>(params, stream);
+                }
         #endif
             } else {
                 TORCH_CHECK(false, "Unsupported tensor dtype for query");
