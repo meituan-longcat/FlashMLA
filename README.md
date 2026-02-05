@@ -44,7 +44,7 @@ Note. For memory-bound cases, we recommend using version [b31bfe7](https://githu
 ### Usage
 
 ```python
-from flash_mla import get_mla_metadata, flash_mla_with_kvcache
+from flash_mla_fp8 import get_mla_metadata, flash_mla_with_kvcache
 
 tile_scheduler_metadata, num_splits = get_mla_metadata(cache_seqlens, s_q * h_q // h_kv, h_kv)
 
