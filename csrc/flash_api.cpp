@@ -9,6 +9,11 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cutlass/fast_math.h>
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <type_traits>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include "kernels/config.h"
 #include "kernels/get_mla_metadata.h"
@@ -16,9 +21,52 @@
 #include "kernels/params.h"
 #include "kernels/splitkv_mla.h"
 
+namespace swap {
 #define CHECK_DEVICE(x) TORCH_CHECK(x.is_cuda(), #x " must be on CUDA")
 #define CHECK_SHAPE(x, ...) TORCH_CHECK(x.sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
+#define BLOCK_SIZE_N_SWITCH(BLOCK_SIZE_N_, ...)                                               \
+[&] {                                                                                         \
+  if (BLOCK_SIZE_N_ <= 8)                                                                     \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 8;                                                    \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ <= 16)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 16;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ <= 24)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 24;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ <= 32)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 32;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ <= 40)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 40;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ <= 48)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 48;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else if (BLOCK_SIZE_N_ <= 56)                                                               \
+  {                                                                                           \
+    constexpr static int BLOCK_SIZE_N = 56;                                                   \
+    return __VA_ARGS__();                                                                     \
+  }                                                                                           \
+  else                                                                                        \
+  {                                                                                           \
+    throw std::runtime_error("Not supported BLOCK_SIZE_N: " + std::to_string(BLOCK_SIZE_N_)); \
+  }                                                                                           \
+}
 
 std::vector<at::Tensor>
 get_mla_metadata(
@@ -36,8 +84,12 @@ get_mla_metadata(
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
     int sm_count = dprops->multiProcessorCount;
-    int num_sm_parts = sm_count / num_heads_k / cutlass::ceil_div(num_heads_per_head_k, Config::BLOCK_SIZE_M);
-
+    int num_sm_parts = 0;
+    BLOCK_SIZE_N_SWITCH(num_heads_per_head_k,
+        [&]() {
+            num_sm_parts = sm_count / num_heads_k / cutlass::ceil_div(num_heads_per_head_k, BLOCK_SIZE_N);
+        }
+    )();
     auto tile_scheduler_metadata = torch::empty({num_sm_parts, TileSchedulerMetaDataSize}, options);
     auto num_splits = torch::empty({batch_size + 1}, options);
     int *tile_scheduler_metadata_ptr = tile_scheduler_metadata.data_ptr<int>();
@@ -50,7 +102,7 @@ get_mla_metadata(
     params.tile_scheduler_metadata_ptr = tile_scheduler_metadata_ptr;
     params.num_splits_ptr = num_splits_ptr;
     params.batch_size = batch_size;
-    params.block_size_n = Config::PAGE_BLOCK_SIZE;
+    params.page_block_size = Config::PAGE_BLOCK_SIZE;
     params.fixed_overhead_num_blocks = Config::FIXED_OVERHEAD_NUM_BLOCKS;
     params.num_sm_parts = num_sm_parts;
     run_get_mla_metadata_kernel(params, stream);
@@ -187,19 +239,32 @@ mha_fwd_kvcache_mla(
 
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     TORCH_CHECK(head_size_k == 576);
-    if (q_dtype == torch::kBFloat16) {
-        run_flash_splitkv_mla_kernel<cutlass::bfloat16_t>(params, stream);
-        run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
-    } else if (q_dtype == torch::kHalf) {
-#ifdef FLASH_MLA_DISABLE_FP16
-        TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
-#else
-        run_flash_splitkv_mla_kernel<cutlass::half_t>(params, stream);
-        run_flash_mla_combine_kernel<cutlass::half_t>(params, stream);
-#endif
-    } else {
-        TORCH_CHECK(false, "Unsupported tensor dtype for query");
-    }
+
+    BLOCK_SIZE_N_SWITCH(q_seq_per_hk,
+        [&]() {
+            if (q_dtype == torch::kBFloat16) {
+                run_flash_splitkv_mla_kernel<cutlass::bfloat16_t, BLOCK_SIZE_N>(params, stream);
+                if (batch_size <= 4){
+                    run_low_latency_mla_combine_kernel<nv_bfloat16>(params, stream);
+                }else{
+                    run_flash_mla_combine_kernel<cutlass::bfloat16_t>(params, stream);
+                }
+            } else if (q_dtype == torch::kHalf) {
+        #ifdef FLASH_MLA_DISABLE_FP16
+                TORCH_CHECK(false, "FlashMLA is compiled with -DFLASH_MLA_DISABLE_FP16. Please remove this flag from your environment and re-compile FlashMLA.");
+        #else
+                run_flash_splitkv_mla_kernel<cutlass::half_t, BLOCK_SIZE_N>(params, stream);
+                if (batch_size <= 4){
+                    run_low_latency_mla_combine_kernel<half>(params, stream);
+                }else{
+                    run_flash_mla_combine_kernel<cutlass::half_t>(params, stream);
+                }
+        #endif
+            } else {
+                TORCH_CHECK(false, "Unsupported tensor dtype for query");
+            }
+        }
+    )();
 
     out = out.view({batch_size, seqlen_q_ori, num_q_heads_per_hk, num_heads_k, head_size_v}).transpose(2, 3)
             .reshape({batch_size, seqlen_q_ori, num_heads_q, head_size_v});
@@ -213,4 +278,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "FlashMLA";
     m.def("get_mla_metadata", &get_mla_metadata);
     m.def("fwd_kvcache_mla", &mha_fwd_kvcache_mla);
+}
+
 }

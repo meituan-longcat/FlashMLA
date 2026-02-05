@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 # pip install flashinfer-python
-from flash_mla import flash_mla_with_kvcache, get_mla_metadata
+from flash_mla_swap import flash_mla_with_kvcache, get_mla_metadata
 
 
 def scaled_dot_product_attention(query, key, value, h_q, h_kv, is_causal=False):
@@ -67,14 +67,14 @@ def run_flash_mla(q, block_table, blocked_k, max_seqlen_pad, block_size, b, s_q,
 
     tile_scheduler_metadata, num_splits = get_mla_metadata(cache_seqlens, s_q * h_q // h_kv, h_kv)
 
-    def flash_mla():
+    def flash_mla_swap():
         return flash_mla_with_kvcache(
             q, blocked_k, block_table, cache_seqlens, dv,
             tile_scheduler_metadata, num_splits, causal=causal,
         )
 
-    out_flash, lse_flash = flash_mla()
-    t = triton.testing.do_bench(flash_mla)
+    out_flash, lse_flash = flash_mla_swap()
+    t = triton.testing.do_bench(flash_mla_swap)
     return out_flash, lse_flash, t
 
 
@@ -402,7 +402,7 @@ def run_flash_mla_triton(q, block_table, blocked_k, max_seqlen_pad, block_size, 
 
 FUNC_TABLE = {
     "torch": run_torch_mla,
-    "flash_mla": run_flash_mla,
+    "flash_mla_swap": run_flash_mla,
     "flash_infer": run_flash_infer,
     "flash_mla_triton": run_flash_mla_triton,
 }
@@ -479,7 +479,7 @@ def compare_a(target, b, s_q, cache_seqlens, h_q, h_kv, d, dv, causal, dtype):
 
 available_targets = [
     "torch",
-    "flash_mla",
+    "flash_mla_swap",
     "flash_infer",
     "flash_mla_triton",
 ]
@@ -493,7 +493,7 @@ shape_configs = [
 def get_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline", type=str, default="torch")
-    parser.add_argument("--target", type=str, default="flash_mla")
+    parser.add_argument("--target", type=str, default="flash_mla_swap")
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--one", action="store_true")
     parser.add_argument("--compare", action="store_true")

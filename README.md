@@ -44,7 +44,7 @@ Note. For memory-bound cases, we recommend using version [b31bfe7](https://githu
 ### Usage
 
 ```python
-from flash_mla import get_mla_metadata, flash_mla_with_kvcache
+from flash_mla_swap import get_mla_metadata, flash_mla_with_kvcache
 
 tile_scheduler_metadata, num_splits = get_mla_metadata(cache_seqlens, s_q * h_q // h_kv, h_kv)
 
@@ -84,7 +84,7 @@ The corresponding FlashMLA version is available here: [OpenDAS/MLAttention](http
 ### Intellifusion
 For the Intellifusion NNP, visit the official website: [Intellifusion](https://www.intellif.com).
 
-The corresponding FlashMLA version is available on Gitee: [Intellifusion/tyllm](https://gitee.com/Intellifusion_2025/tyllm/blob/master/python/tylang/flash_mla.py).
+The corresponding FlashMLA version is available on Gitee: [Intellifusion/tyllm](https://gitee.com/Intellifusion_2025/tyllm/blob/master/python/tylang/flash_mla_swap.py).
 
 
 ### Iluvatar Corex
